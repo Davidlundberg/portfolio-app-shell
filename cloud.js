@@ -63,6 +63,18 @@ function setSyncMeta(patch) {
 // other device's edit.
 function noteLocalChange() {
   setSyncMeta({ localDirty: true, localChangedAt: new Date().toISOString() });
+  localChangeSeq++;
+}
+// Counts edits in this page's memory. cloudPushState tells "edited while I was
+// pushing" by this, not by the timestamp: a clock that is wrong or steps back
+// must not be able to hide an edit (nor be locked in by it).
+let localChangeSeq = 0;
+// A push RESPONSE older than the stamp this device already knows (a late
+// reply) must not move it back. A freshly accepted read is exact and sets it
+// directly.
+function stampForward(s) {
+  const k = syncMeta().knownCloudStamp;
+  return !k || Date.parse(s) >= Date.parse(k) ? s : k;
 }
 
 // ─── Client bootstrap ────────────────────────────────────────────────────────
@@ -71,7 +83,20 @@ function cloudReady() { return !!(sb && cloudSession); }
 // Sync health: the needs-attention strip surfaces this so a silently failing
 // backup can never go unnoticed for weeks.
 let lastCloudError = null;
+let lastCloudErrorKind = null;   // 'read' (could not get the cloud copy) | 'save' (not backed up)
 function cloudSyncIssue() { return lastCloudError; }
+function setCloudIssue(msg, kind) { lastCloudError = msg; lastCloudErrorKind = kind; }
+function clearCloudIssue() { lastCloudError = null; lastCloudErrorKind = null; }
+const CLOUD_READ_SENTENCE = "Couldn't reach your cloud — showing this device's copy.";
+const CLOUD_SAVE_SENTENCE = 'Not backed up right now — your edits are safe on this device and will retry.';
+// The header label and the attention strip follow the issue in both
+// directions, including after ordinary saves that never call render().
+let shownSyncIssue = false;   // what renderCloudButton last drew
+function syncIssueChanged() {
+  if (!!lastCloudError === shownSyncIssue) return;
+  renderCloudButton();
+  if (typeof renderAttentionStrip === 'function') renderAttentionStrip();
+}
 
 async function initCloud() {
   if (typeof window.supabase === 'undefined') return false; // CDN unreachable; local mode unaffected
@@ -183,7 +208,9 @@ async function afterSignIn() {
     authMsg('Syncing your portfolio with the cloud…');
     await syncOnSignIn();
     await seedHistory();
-    authMsg('Done — this machine now syncs continuously. Sign in with the same email on your phone.');
+    authMsg(cloudSyncIssue()
+      ? "Couldn't sync yet — your data is safe on this machine. It will keep trying."
+      : 'Done — this machine now syncs continuously. Sign in with the same email on your phone.');
     setTimeout(hideAuthGate, 3000);
     renderCloudButton();
   } else {
@@ -207,15 +234,38 @@ function stateDoc() {
 
 // Guard a pulled doc before adopting it — a malformed doc must never nuke
 // local data.
-function adoptDoc(doc) {
+//
+// keepNewerLocalPrices is for the sync pull only. The cloud copy is only as
+// fresh as the last real edit (a refresh never pushes), so a pull landing
+// after a price refresh would put old prices back on screen. A restore must
+// give back exactly what was stored, so it leaves this off.
+function adoptDoc(doc, { keepNewerLocalPrices = false } = {}) {
   if (!doc || !Array.isArray(doc.holdings)) return false;
   const mine = new Map(holdings.map(h => [h.id, h]));
-  holdings = doc.holdings.map(h => keepFxStamps({ type: 'stock', ...h }, h.id != null ? mine.get(h.id) : null));
+  holdings = doc.holdings.map(h => {
+    const local = h.id != null ? mine.get(h.id) : null;
+    const out = keepFxStamps({ type: 'stock', ...h }, local);
+    if (keepNewerLocalPrices && keepsLocalPrice(out, local)) { out.price = local.price; out.updated = local.updated; }
+    return out;
+  });
   if (doc.targets) Object.assign(targets, doc.targets);
   transactions      = doc.transactions || [];
   contributionRules = doc.contributionRules || [];
   lastSaved         = doc.lastSaved || null;
   return true;
+}
+
+// A newer local price survives a pull only for the same holding, not typed by
+// hand (his own price edit always travels with the cloud copy), and measured
+// against the same calibration: a calibration changed on the other device
+// re-bases the estimate, so its price is the one that fits.
+function keepsLocalPrice(incoming, local) {
+  if (!local || local.ticker !== incoming.ticker) return false;
+  if (!(Date.parse(local.updated) > Date.parse(incoming.updated || 0))) return false;
+  if (isManualPrice(local) || isManualPrice(incoming)) return false;
+  const a = local.calibration, b = incoming.calibration;
+  if (!a && !b) return true;
+  return !!a && !!b && a.date === b.date && a.nav === b.nav;
 }
 
 // The SEK NAV/FX stamps (fxHistory) are written by whichever device refreshes
@@ -256,9 +306,25 @@ async function cloudFetchInsights() {
   return data;
 }
 
+// The push in flight, so a sync can wait for a save whose reply is late
+// instead of reading around it. lastPushOutcome is what the re-arbitration
+// after a compare-and-swap miss did ({ did, ok }); the boolean result stays
+// what every caller already reads.
+let pushInFlight = null;
+let lastPushOutcome = null;
 async function cloudPushState() {
+  const p = pushStateOnce();
+  pushInFlight = p;
+  try { return await p; }
+  finally { if (pushInFlight === p) pushInFlight = null; }
+}
+async function pushStateOnce() {
+  lastPushOutcome = null;
   if (!cloudReady()) return false;
   const meta = syncMeta();
+  // An edit made while this push is in flight must stay dirty: it is not in
+  // the doc being sent.
+  const seqAtStart = localChangeSeq;
   let data, error;
   if (meta.knownCloudStamp) {
     // Compare-and-swap: only overwrite the cloud version this device last
@@ -271,7 +337,8 @@ async function cloudPushState() {
       .select('updated_at'));
     if (!error && (!data || !data.length)) {
       console.warn('[cloud] push rejected — cloud moved; re-arbitrating');
-      await syncOnSignIn();
+      // This push is the one in flight: the sync must not wait for it.
+      lastPushOutcome = await syncOnSignIn({ fromPush: true }) || { did: null, ok: false };
       return false;
     }
     data = data && data[0];
@@ -281,21 +348,27 @@ async function cloudPushState() {
       .select('updated_at').single());
   }
   if (error || !data) {
-    lastCloudError = error?.message || 'push returned no row';
+    setCloudIssue(error?.message || 'push returned no row', 'save');
     console.warn('[cloud] push failed:', lastCloudError);
+    syncIssueChanged();
     return false;
   }
-  lastCloudError = null;
+  clearCloudIssue();
+  syncIssueChanged();
   lastSaved = new Date().toISOString();
-  unsaved = false;
-  setSyncMeta({ knownCloudStamp: data.updated_at, everSynced: true, localDirty: false });
+  const quiet = localChangeSeq === seqAtStart;
+  if (quiet) unsaved = false;
+  setSyncMeta({ knownCloudStamp: stampForward(data.updated_at), everSynced: true,
+                ...(quiet ? { localDirty: false } : {}) });
   saveLocal();
   return true;
 }
 
-async function cloudPullState() {
-  const row = await cloudFetchState();
-  if (!row || !adoptDoc(row.doc)) return false;
+// Adopts the row syncOnSignIn already fetched — a second read could fail and
+// leave this device believing it is current while holding old holdings.
+async function cloudPullState(row) {
+  if (row === undefined) row = await cloudFetchState();   // only callers with no row in hand (a bare pull)
+  if (!row || !adoptDoc(row.doc, { keepNewerLocalPrices: true })) return false;
   unsaved = false;
   setSyncMeta({ knownCloudStamp: row.updated_at, everSynced: true, localDirty: false });
   saveLocal();
@@ -342,18 +415,33 @@ async function cloudFetchHistory() {
 // ─── Sync orchestration ──────────────────────────────────────────────────────
 let syncInFlight = false;
 
-async function syncOnSignIn() {
-  if (syncInFlight) return;
+// retry = a quiet re-run for a failed read (maybeRetrySync): it never toasts a
+// failure again.
+async function syncOnSignIn({ retry = false, fromPush = false } = {}) {
+  if (syncInFlight) return null;
   syncInFlight = true;
   try {
-    let row;
-    try { row = await cloudFetchState(); }
-    catch (e) {
-      lastCloudError = e.message;
-      toast('Cloud unreachable — working from this device. ' + e.message, 6000);
-      return;
+    // A save whose reply is late would otherwise be read around: the cloud
+    // already has it, this device does not know yet. Wait for it (bounded) —
+    // unless this sync was started BY that push, which would wait on itself.
+    if (pushInFlight && !fromPush) {
+      await Promise.race([pushInFlight.catch(() => {}), new Promise(r => setTimeout(r, 10000))]);
     }
-    lastCloudError = null;
+    // A push that lands while the read is slow moves the known stamp; the row
+    // that comes back is then older than what this device already wrote, and
+    // adopting it would lose that edit. Read again (bounded), never adopt it.
+    let row, accepted = false;
+    for (let tries = 0; tries < 3 && !accepted; tries++) {
+      const before = syncMeta().knownCloudStamp || null;
+      try { row = await cloudFetchState(); }
+      catch (e) {
+        readFailed(e.message, retry);
+        return { did: null, ok: false };
+      }
+      accepted = (syncMeta().knownCloudStamp || null) === before;
+    }
+    if (!accepted) { readFailed('the cloud kept changing while reading', retry); return { did: null, ok: false }; }
+    clearCloudIssue();
     const meta = syncMeta();
     const dec = syncDecision({
       cloudStamp: row ? row.updated_at : null,
@@ -362,31 +450,74 @@ async function syncOnSignIn() {
       localDirty: !!meta.localDirty,
       localChangedAt: meta.localChangedAt || null,
     });
-    // A deliberate overwrite (LWW push / conflict-keep-local) targets the
-    // version we just fetched — record it so the CAS in cloudPushState matches.
-    if (row) setSyncMeta({ knownCloudStamp: row.updated_at });
+    // Only a push targets the version we just fetched (CAS in cloudPushState),
+    // so only those branches record its stamp up front. A pull records it
+    // after adoption, so a failed pull can never look current.
+    const stampFetched = () => { if (row) setSyncMeta({ knownCloudStamp: row.updated_at }); };   // an accepted read is exact
+    let did = null;     // 'pull' | 'push' | null
+    let ok = true;
     if (dec === 'first-sync-conflict') {
       const useCloud = confirm(
         'This device has its own unsynced data, and your cloud account already has a portfolio.\n\n' +
         'OK = use the CLOUD copy (recommended — this device\'s local data is replaced)\n' +
         'Cancel = keep THIS DEVICE\'s data and overwrite the cloud'
       );
-      if (useCloud) await cloudPullState(); else await cloudPushState();
+      if (useCloud) { did = 'pull'; ok = await cloudPullState(row); }
+      else { did = 'push'; stampFetched(); ok = await cloudPushState(); }
     } else if (dec === 'pull') {
-      await cloudPullState();
+      did = 'pull'; ok = await cloudPullState(row);
     } else if (dec === 'push') {
-      await cloudPushState();
+      did = 'push'; stampFetched(); ok = await cloudPushState();
     }
+    if (did === 'pull' && !ok) {
+      // Malformed cloud doc: local data stays, the stamp stays unwritten.
+      setCloudIssue('the cloud copy could not be read', 'read');
+      if (!retry) toast('Cloud copy unreadable — your data on this device is untouched.', 6000);
+      render();
+      renderCloudButton();
+      return { did, ok: false };
+    }
+    if (did === 'push' && !ok && !lastCloudError) setCloudIssue('the cloud changed while saving', 'save');
     applyContributionRules();
     render();
     renderTargetInputs();
+    renderCloudButton();
     await loadHistory();
     renderPerformanceChart();
-    toast('Portfolio synced ✓');
+    if (did === 'push' && !ok) {
+      // Only if it is still true, and never from a quiet retry.
+      if (!retry && (syncMeta().localDirty || lastCloudError)) {
+        toast('Your edits are safe on this device but not backed up yet.', 6000);
+      }
+    } else if (did) {
+      toast('Portfolio synced ✓');
+    }
+    return { did, ok };
   } finally {
     syncInFlight = false;
   }
 }
+
+function readFailed(msg, retry) {
+  setCloudIssue(msg, 'read');
+  if (!retry) toast(CLOUD_READ_SENTENCE + ' ' + msg, 6000);
+  syncIssueChanged();
+}
+
+// A failed READ with no local edits leaves "Not synced" with nothing that
+// would ever try again. While the issue stands and he is signed in, a return
+// to the network, to the foreground, or the 15-minute refresh tries once more
+// — at most every 30 s, never during a sync, never under anything he is typing in.
+let lastSyncRetry = 0;
+function maybeRetrySync() {
+  if (!cloudReady() || !cloudSyncIssue() || syncInFlight) return;
+  if (Date.now() - lastSyncRetry < 30000) return;
+  if (editingId || quickPriceId || splittingId || document.querySelector('#updBody input[data-dirty]')) return;
+  lastSyncRetry = Date.now();
+  syncOnSignIn({ retry: true }).catch(() => {});
+}
+window.addEventListener('online', maybeRetrySync);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') maybeRetrySync(); });
 
 // Local machine only: merge data/history.json into cloud history — fills
 // every date the cloud lacks, never touches existing rows (server close
@@ -427,11 +558,26 @@ async function cloudVersionRestore() {
   const { data: v, error: vErr } = await sb.from('portfolio_state_versions')
     .select('doc').eq('id', chosen.id).single();
   if (vErr || !v || !adoptDoc(v.doc)) { toast('Version unreadable — nothing changed.'); return; }
-  await cloudPushState();
+  // Before anything can fail: the restored copy is an edit this device now
+  // holds. Saved here and on disk first, so a failed push and a reload bring
+  // back the restore, not the copy it replaced.
+  noteLocalChange();
+  saveLocal();
+  await writeDiskMirror();
+  const pushed = await cloudPushState();
+  const out = lastPushOutcome;
   applyContributionRules();
   render(); renderTargetInputs();
   await loadHistory(); renderPerformanceChart();
-  toast('Cloud version restored ✓');
+  if (pushed || (out && out.did === 'push' && out.ok)) {
+    await writeDiskMirror();   // a no-op on the phone
+    toast('Cloud version restored ✓');
+  } else if (out && out.did === 'pull' && out.ok) {
+    // The cloud moved on and its copy was adopted (the pull wrote the disk mirror).
+    toast('The cloud changed while restoring — this device now has the latest cloud copy.', 6000);
+  } else {
+    toast('Restored on this device, but not backed up yet.', 6000);
+  }
 }
 
 // ─── Header button ───────────────────────────────────────────────────────────
@@ -439,8 +585,11 @@ function renderCloudButton() {
   const btn = document.getElementById('btnCloud');
   if (!btn) return;
   btn.style.display = '';
+  shownSyncIssue = !!cloudSyncIssue();
   if (cloudReady()) {
-    btn.textContent = IS_SHELL ? '☁ Synced' : '☁ Cloud synced';
+    // Never claim "Synced" while the last push failed.
+    btn.textContent = cloudSyncIssue() ? '☁ Not synced'
+      : IS_SHELL ? '☁ Synced' : '☁ Cloud synced';
     btn.onclick = showCloudMenu;
   } else {
     btn.textContent = IS_SHELL ? '☁ Sign in' : '☁ Set up phone access';
@@ -454,7 +603,9 @@ function showCloudMenu() {
   document.getElementById('cloudMenu').style.display = 'flex';
   const info = document.getElementById('cloudMenuInfo');
   if (info) {
-    info.textContent = IS_SHELL
+    info.textContent = cloudSyncIssue()
+      ? (lastCloudErrorKind === 'read' ? CLOUD_READ_SENTENCE : CLOUD_SAVE_SENTENCE)
+      : IS_SHELL
       ? 'Synced with your private cloud.'
       : 'This machine syncs continuously. Phone app: ' + CLOUD_APP_URL;
   }

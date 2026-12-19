@@ -111,6 +111,7 @@ let holdings   = [];
 let lastSaved  = null;
 let editingId     = null;
 let quickPriceId  = null;
+let tableRendering = false;    // renderTable swapping rows: a focusout then is the swap, not him
 let splittingId   = null;
 let unsaved    = false;
 let importRows = [];
@@ -204,8 +205,10 @@ function shortDate(iso, now = new Date()) {
 
 function typeBadge(type) {
   const t = type || 'stock';
-  const label = TYPE_CONFIG[t]?.label || t;
-  return `<span class="type-badge type-${t}">${esc(label)}</span>`;
+  // The class comes from a doc anyone with the cloud row could have written:
+  // only a known type becomes part of it.
+  const known = Object.hasOwn(TYPE_CONFIG, t);
+  return `<span class="type-badge type-${known ? t : 'other'}">${esc(known ? TYPE_CONFIG[t].label : t)}</span>`;
 }
 
 let autosaveTimer = null;
@@ -1348,7 +1351,15 @@ function undoDelete() {
 // ─── Inline edit ──────────────────────────────────────────────────────────────
 // Edit opens on the position (a split fund's two lots edit as one), in place
 // of its line. On the phone the line is the only way in.
+// A price typed in the open box is saved before another form takes over —
+// what its blur would have done.
+function flushQuickPrice(exceptKey = null) {
+  if (!quickPriceId || quickPriceId === exceptKey) return;
+  const cur = document.getElementById(`qp-${quickPriceId}`);
+  if (cur && cur.dataset.typed) saveQuickPrice(quickPriceId);
+}
 function startEdit(id) {
+  flushQuickPrice();
   editingId = positionKey(id); quickPriceId = null; splittingId = null;
   renderTable();
   document.getElementById(`he-row-${editingId}`)?.scrollIntoView?.({ block: 'nearest' });
@@ -1417,6 +1428,7 @@ function saveEdit(id) {
 
 // ─── Split holding ────────────────────────────────────────────────────────────
 function startSplit(id) {
+  flushQuickPrice();
   editingId = null; quickPriceId = null; splittingId = id;
   renderTable();
 }
@@ -1638,7 +1650,9 @@ function isManualPrice(h) {
 
 // Group an account's holdings into panel lines; split pairs become one line.
 function updateLinesFor(acct) {
-  const rows = holdings.filter(h => (h.account || '') === acct);
+  // A holding with no account is labelled 'Unassigned' on its tile, so that is
+  // the name the panel gets; a stored '' and a literal 'Unassigned' are one.
+  const rows = holdings.filter(h => (h.account || 'Unassigned') === acct);
   const lines = [], used = new Set();
   for (const h of rows) {
     if (used.has(h.id)) continue;
@@ -1678,6 +1692,7 @@ function openUpdatePanel(acct) {
 }
 function closeUpdatePanel() {
   updAccount = null;
+  document.getElementById('updBody').innerHTML = '';   // edited inputs must not outlive the panel
   document.getElementById('updCard').style.display = 'none';
 }
 function switchUpdateAccount(acct) {
@@ -1688,7 +1703,7 @@ function switchUpdateAccount(acct) {
 function renderUpdatePanel() {
   if (!updAccount) return;
   const sel = document.getElementById('updAccount');
-  const accts = [...new Set(holdings.map(h => h.account || ''))].filter(Boolean);
+  const accts = [...new Set(holdings.map(h => h.account || 'Unassigned'))];
   sel.innerHTML = accts.map(a =>
     `<option value="${esc(a)}" ${a === updAccount ? 'selected' : ''}>${esc(a)}</option>`).join('');
 
@@ -1698,7 +1713,7 @@ function renderUpdatePanel() {
     const ageDays = l.manual && holdings.find(h => h.id === key)?.updated
       ? Math.floor((Date.now() - new Date(holdings.find(h => h.id === key).updated)) / 86400000)
       : null;
-    return `<div class="upd-line">
+    return `<div class="upd-line" data-ids="${esc(l.ids.join(','))}" data-name="${esc(l.name)}">
       <div class="upd-line-info">
         <div class="upd-line-name">${esc(l.name)}
           ${l.splitPct != null ? `<span class="upd-split-badge">split ${l.splitPct}% US / ${100 - l.splitPct}% Intl</span>` : ''}
@@ -1720,24 +1735,40 @@ function renderUpdatePanel() {
 function saveUpdatePanel() {
   if (!updAccount) return;
   let changed = 0;
-  for (const l of updateLinesFor(updAccount)) {
-    const key = l.ids[0];
-    const qEl = document.getElementById(`upd-q-${key}`);
-    if (!qEl) continue;
-    const qty = parseFloat(qEl.value);
-    if (isNaN(qty) || qty < 0) continue;
-    const pEl = document.getElementById(`upd-p-${key}`);
-    const price = pEl ? parseFloat(pEl.value) : null;
-    changed += applyQuantityUpdate(l.ids, qty,
-      { price: pEl && !isNaN(price) && price > 0 ? price : null, source: 'manual' });
+  const needLook = [];
+  for (const row of document.querySelectorAll('#updBody .upd-line')) {
+    const qEl = row.querySelector('input[id^="upd-q-"]');
+    const pEl = row.querySelector('input[id^="upd-p-"]');
+    // Only what he edited: a sync or an accrual may have moved an untouched
+    // line since the panel was drawn, and writing its old text back would
+    // revert it and log a false true-up. Quantity and price are independent.
+    const qDirty = !!(qEl && qEl.dataset.dirty), pDirty = !!(pEl && pEl.dataset.dirty);
+    if (!qDirty && !pDirty) continue;
+    // The line as it is now, found by any of the ids it was drawn with (a pull
+    // can reorder a split pair's lots).
+    const ids = (row.dataset.ids || '').split(',');
+    const l = updateLinesFor(updAccount).find(x => x.ids.some(id => ids.includes(id)));
+    const qty = qDirty ? parseFloat(qEl.value) : null;     // a cleared box is invalid, not zero
+    const px  = pDirty ? parseFloat(pEl.value) : null;
+    const bad = !l || (qDirty && (isNaN(qty) || qty < 0)) || (pDirty && (isNaN(px) || !(px > 0)));
+    if (bad) { needLook.push(row.dataset.name || 'a line'); continue; }
+    changed += applyQuantityUpdate(l.ids, qDirty ? qty : l.qty, { price: pDirty ? px : null, source: 'manual' });
+    // Applied: this line no longer counts as edited, and keeps what he typed.
+    for (const el of [qEl, pEl]) if (el) delete el.dataset.dirty;
   }
-  if (changed) {
-    markUnsaved(); render(); renderUpdatePanel();
-    toast(`Updated ${changed} position${changed !== 1 ? 's' : ''} ✓`);
-  } else {
-    toast('No changes to save.');
+  if (changed) markUnsaved();
+  render();
+  if (needLook.length) {
+    // The panel and his text stay as they are; only the lines that were fine saved.
+    toast(`${changed ? `Updated ${changed} position${changed !== 1 ? 's' : ''}. ` : ''}Not saved — check ${needLook.join(', ')}.`, 6000);
+    return;
   }
+  renderUpdatePanel();   // fresh inputs: nothing stays marked edited
+  toast(changed ? `Updated ${changed} position${changed !== 1 ? 's' : ''} ✓` : 'No changes to save.');
 }
+document.getElementById('updBody')?.addEventListener('input', e => {
+  if (e.target.matches('input')) e.target.dataset.dirty = '1';
+});
 
 // Put a question in the Ask box — filled, never sent — and take him to it.
 // For chips that live OUTSIDE the Ask card (the attention strip, This week's
@@ -1841,14 +1872,23 @@ function renderAttentionStrip() {
 // Keyed by the position: a price typed for a split fund lands on both lots,
 // or they would stop matching and the fund would show as two lines again.
 function startQuickPrice(id) {
+  const key = positionKey(id);
+  // Opening another box while this one holds a typed number is a blur: save it.
+  flushQuickPrice(key);
   if (editingId) cancelEdit();
-  quickPriceId = positionKey(id);
+  quickPriceId = key;
   renderTable();
 }
-function saveQuickPrice(id) {
+// deliberate = Enter: saves a valid value even if he never typed (confirming
+// the number shown). A blur saves only what he typed — opening the box and
+// leaving must not become an edit, nor record a proxy fund's estimate as a
+// real NAV calibration. "Typed" lives on the input itself (dataset.typed), so
+// it can never carry over to another position's box.
+function saveQuickPrice(id, deliberate = false) {
   if (quickPriceId !== id) return;
   const inp = document.getElementById(`qp-${id}`);
   if (!inp) { quickPriceId = null; return; }
+  if (!deliberate && !inp.dataset.typed) { cancelQuickPrice(); return; }
   const val = parseFloat(inp.value);
   if (!isNaN(val) && val >= 0) {
     const lots = positionLots(id);
@@ -2923,7 +2963,7 @@ function render() {
 // "Holdings · 10 positions": a split fund's US/Intl pair is one position, the
 // same grouping Update positions uses.
 function positionCount() {
-  return [...new Set(holdings.map(h => h.account || ''))]
+  return [...new Set(holdings.map(h => h.account || 'Unassigned'))]
     .reduce((n, a) => n + updateLinesFor(a).length, 0);
 }
 
@@ -3085,10 +3125,13 @@ function renderTable() {
   const tfoot = document.getElementById('tableFoot');
 
   if (!holdings.length) {
-    editingId = null;
-    tbody.innerHTML = `<tr><td colspan="7">
-      <div class="empty-state"><p>No holdings yet — add one in Plan &amp; settings below, or import a CSV from ⋯.</p></div>
-    </td></tr>`;
+    editingId = null; quickPriceId = null; splittingId = null;
+    tableRendering = true;
+    try {
+      tbody.innerHTML = `<tr><td colspan="7">
+        <div class="empty-state"><p>No holdings yet — add one in Plan &amp; settings below, or import a CSV from ⋯.</p></div>
+      </td></tr>`;
+    } finally { tableRendering = false; }
     tfoot.innerHTML = '';
     return;
   }
@@ -3116,9 +3159,13 @@ function renderTable() {
   // Edit is keyed by the position; a pull can reorder its lots, so follow it.
   const editLots = editingId ? positionLots(editingId) : [];
   editingId = editLots[0]?.id ?? null;
+  // The same for the price box and the split form: follow the position, and a
+  // position that is gone (deleted, split, merged) closes its form — no save.
+  quickPriceId = (quickPriceId && positionLots(quickPriceId)[0]?.id) || null;
+  if (splittingId && positionLots(splittingId).length !== 1) splittingId = null;
 
   // Rows before the open Edit form, the form, and rows after it — so a
-  // background render can leave the form's own node alone (keepEditRow).
+  // background render can leave the form's own node alone (reconcileRows).
   let before = '', html = '', editHtml = '';
 
   acctOrder.forEach((acct, acctIdx) => {
@@ -3148,15 +3195,26 @@ function renderTable() {
     }
   });
 
-  if (!keepEditRow(tbody, editLots, before, html)) tbody.innerHTML = before + editHtml + html;
+  // The open forms are never rebuilt: removing or moving the node he is typing
+  // in blurs it and drops what the browser holds for it (selection, caret, a
+  // trailing "." a number box reports as nothing). reconcileRows keeps those
+  // rows' own nodes and builds everything else around them.
+  const tpl = document.createElement('template');
+  tpl.innerHTML = before + editHtml + html;
+  tableRendering = true;     // a focusout while rows come out is the swap, not him leaving
+  let kept;
+  try { kept = reconcileRows(tbody, [...tpl.content.children], editLots); }
+  finally { tableRendering = false; }
 
-  if (quickPriceId) {
+  if (quickPriceId && !kept.qp) {            // just opened
     const inp = document.getElementById(`qp-${quickPriceId}`);
     if (inp) { inp.focus(); inp.select(); }
   }
   if (splittingId) {
-    const inp = document.getElementById(`sp-pct-${splittingId}`);
-    if (inp) { inp.focus(); inp.select(); }
+    if (!kept.sp) {                           // just opened
+      const inp = document.getElementById(`sp-pct-${splittingId}`);
+      if (inp) { inp.focus(); inp.select(); }
+    } else updateSplitPreview(splittingId);
   }
 
   tfoot.innerHTML = `<tr>
@@ -3164,6 +3222,74 @@ function renderTable() {
     <td class="num h-val">${holdValueHtml(tot)}</td>
     <td class="h-alloc">100%</td><td></td>
   </tr>`;
+}
+
+// Swap the table's rows for `fresh` while keeping, as the same DOM nodes, the
+// rows that hold what he is working in: Edit's form, the open price box, the
+// open split form. Everything else is removed and rebuilt around them. Returns
+// which of the price box and split form were kept.
+function reconcileRows(tbody, fresh, editLots) {
+  const kept = new Map();   // existing node -> the row in `fresh` it stands for
+  const out = { qp: false, sp: false };
+
+  if (editLots.length) {
+    const row = document.getElementById(`he-row-${editLots[0].id}`);
+    const nu = fresh.find(r => r.id === `he-row-${editLots[0].id}`);
+    if (row && nu && row.parentNode === tbody && row.dataset.lots === editLots.map(x => x.id).join(',')) {
+      refreshEditRow(row, editLots);
+      kept.set(row, nu);
+    }
+  }
+
+  const qp = quickPriceId && document.getElementById(`qp-${quickPriceId}`);
+  const qpRow = qp && qp.closest('tr');
+  const qpNew = qpRow && fresh.find(r => r.classList.contains('hold-row') && r.dataset.key === quickPriceId);
+  if (qpRow && qpRow.parentNode === tbody && qpNew && qp.dataset.key === quickPriceId) {
+    // Every cell but the one holding the box takes the new markup (value,
+    // share, name, meta); the box keeps its node and whatever he typed. Left
+    // alone and untouched, it takes the fresh price — re-selected if he is in it.
+    const old = [...qpRow.children], nc = [...qpNew.children];
+    old.forEach((td, i) => { if (nc[i] && !td.contains(qp)) qpRow.replaceChild(nc[i], td); });
+    qpRow.className = qpNew.className;
+    const ni = qpNew.querySelector('input');
+    if (!qp.dataset.typed && ni && qp.value !== ni.value) {
+      qp.value = ni.value;
+      qp.setAttribute('value', ni.getAttribute('value'));
+      if (document.activeElement === qp) qp.select();
+    }
+    kept.set(qpRow, qpNew);
+    out.qp = true;
+  }
+
+  const spPct = splittingId && document.getElementById(`sp-pct-${splittingId}`);
+  const spRow = spPct && spPct.closest('tr');
+  const spNew = spRow && fresh.find(r => r.classList.contains('hold-split'));
+  if (spRow && spRow.parentNode === tbody && spNew) {
+    const t = spRow.querySelector('.sp-title'), nt = spNew.querySelector('.sp-title');
+    if (t && nt) t.textContent = nt.textContent;
+    kept.set(spRow, spNew);
+    out.sp = true;
+  }
+
+  for (const el of [...tbody.children]) if (!kept.has(el)) el.remove();
+
+  const target = fresh.map(r => { for (const [old, nu] of kept) if (nu === r) return old; return r; });
+  // Kept rows already in the DOM keep their relative order where the new
+  // order agrees, starting from the one he is in; a kept row the new order
+  // would put on the other side of it is the only kind that has to be moved.
+  const inDom = [...tbody.children];
+  const pivot = inDom.find(n => n.contains(document.activeElement)) || inDom[0];
+  const stable = new Set(pivot ? [pivot] : []);
+  for (const n of inDom) {
+    if (stable.has(n)) continue;
+    if ([...stable].every(s => (inDom.indexOf(n) < inDom.indexOf(s)) === (target.indexOf(n) < target.indexOf(s)))) stable.add(n);
+  }
+  let ref = null;
+  for (let i = target.length - 1; i >= 0; i--) {
+    if (!stable.has(target[i])) tbody.insertBefore(target[i], ref);
+    ref = target[i];
+  }
+  return out;
 }
 
 // One position's line. Desktop: the seven-column row with its buttons. Phone
@@ -3297,13 +3423,7 @@ function holdEditRowHtml(lots) {
 // When the same position is still being edited, keep the form's node and
 // rebuild only the rows around it; fields he has not touched take the fresh
 // values (a refreshed price shows up), fields he has touched keep his.
-function keepEditRow(tbody, lots, before, after) {
-  if (!lots.length) return false;
-  const row = document.getElementById(`he-row-${lots[0].id}`);
-  if (!row || row.parentNode !== tbody || row.dataset.lots !== lots.map(x => x.id).join(',')) return false;
-  for (const el of [...tbody.children]) if (el !== row) el.remove();
-  row.insertAdjacentHTML('beforebegin', before);
-  row.insertAdjacentHTML('afterend', after);
+function refreshEditRow(row, lots) {
   const h = lots[0], key = h.id;
   const live = {
     [`en-${key}`]: h.name, [`etick-${key}`]: h.ticker || '', [`et-${key}`]: h.type,
@@ -3316,7 +3436,6 @@ function keepEditRow(tbody, lots, before, after) {
   }
   const note = row.querySelector('.he-split-note');
   if (note && lots.length > 1) note.textContent = splitLabel(lots);
-  return true;
 }
 
 function holdSplitRowHtml(h) {
@@ -3375,19 +3494,22 @@ function holdSplitRowHtml(h) {
   tbody.addEventListener('keydown', e => {
     const t = e.target;
     if (t.id && t.id.startsWith('qp-')) {
-      if (e.key === 'Enter') saveQuickPrice(t.dataset.key);
+      if (e.key === 'Enter') saveQuickPrice(t.dataset.key, true);
       if (e.key === 'Escape') cancelQuickPrice();
     }
   });
   tbody.addEventListener('focusout', e => {
     const t = e.target;
+    if (tableRendering) return;
     if (t.id && t.id.startsWith('qp-')) saveQuickPrice(t.dataset.key);
   });
   // What he has touched in Edit: saveEdit applies only these, and a
-  // background render keeps them (keepEditRow).
+  // background render keeps them (reconcileRows).
   const touched = e => {
+    if (tableRendering) return;
     const t = e.target;
     if (t.closest('.he-form')) t.dataset.dirty = '1';
+    if (t.id && t.id.startsWith('qp-')) t.dataset.typed = '1';
     if (t.dataset.act === 'sp-pct') updateSplitPreview(t.dataset.key);
   };
   tbody.addEventListener('input', touched);
@@ -5492,7 +5614,7 @@ const ASK_KEEP_TURNS = 30, ASK_HISTORY_TURNS = 10, ASK_OPEN_TURNS = 2;
 // Which shell asked, for the function's log line (`v=`), so "is the phone on
 // the new shell?" and "is anyone using Ask?" are log queries, not guesses.
 // Must equal sw.js VERSION — tests/ask.spec.js fails the build when they drift.
-const ASK_SHELL_VERSION = 'v1.13.0';
+const ASK_SHELL_VERSION = 'v1.13.1';
 let askBusy = false;
 let askAbort = null;               // the in-flight question's AbortController
 let askShowEarlier = false;
@@ -6473,7 +6595,11 @@ if (IS_SHELL) {
 // Auto-refresh prices on load (after UI settles) and every 15 minutes
 setTimeout(() => refreshAllPrices({ silent: true }), 1200);
 setInterval(() => {
-  if (!document.hidden) refreshAllPrices({ silent: true });
+  if (document.hidden) return;
+  // After the refresh, which carries a pending edit up itself: a failed cloud
+  // read or save that is still standing then tries again, once.
+  Promise.resolve(refreshAllPrices({ silent: true })).catch(() => {})
+    .finally(() => { if (typeof maybeRetrySync === 'function') maybeRetrySync(); });
 }, 15 * 60 * 1000);
 
 // Keep "X min ago" label current
