@@ -1298,7 +1298,10 @@ function deleteHolding(id) {
   if (!lots.length) return;
   const h = lots[0];
   const where = h.account ? ` (${h.account})` : '';
-  if (!confirm(`Delete ${h.name}${where}, worth ${fmt$(lotsValue(lots))}?\n\n` +
+  const feeding = contributionRules.filter(r => ruleLots(r).some(l => lots.includes(l)));
+  const pauses = feeding.map(r =>
+    `Its ${fmt$(r.amount)} ${CADENCE_LABELS[r.cadence] || r.cadence} contribution will pause.\n\n`).join('');
+  if (!confirm(`Delete ${h.name}${where}, worth ${fmt$(lotsValue(lots))}?\n\n` + pauses +
                `You can undo this for 10 seconds.`)) return;
   // Indices in the array as it was, ascending, so Undo re-inserts in order.
   const removed = lots.map(x => ({ holding: x, index: holdings.indexOf(x) })).sort((a, b) => a.index - b.index);
@@ -1457,6 +1460,14 @@ function confirmSplit(id) {
   const now  = new Date().toISOString();
   const h1   = { ...h, id: uid(), quantity: qty1, sleeve: slv1, updated: now };
   const h2   = { ...h, id: uid(), quantity: qty2, sleeve: slv2, updated: now };
+  // Rules aimed at this holding follow it onto both halves: lotIds gets the old
+  // id replaced by the two new ones, whatever the two sleeves are.
+  for (const rule of contributionRules) {
+    const ids = rule.lotIds?.length ? rule.lotIds : ruleLots(rule).map(x => x.id);
+    if (!ids.includes(id)) continue;
+    rule.lotIds = ids.flatMap(x => x === id ? [h1.id, h2.id] : [x]);
+    rule.holdingId = h1.id;
+  }
   holdings   = holdings.flatMap(x => x.id === id ? [h1, h2] : [x]);
   splittingId = null;
   markUnsaved(); render();
@@ -2222,7 +2233,7 @@ function simulateFire({ start, monthlyContrib, annualSpend, muAnnual, sigmaAnnua
 
 function monthlyContribFromRules() {
   const perMonth = { biweekly: 26 / 12, semimonthly: 2, monthly: 1 };
-  return +contributionRules.reduce((s, r) => s + (r.amount || 0) * (perMonth[r.cadence] || 1), 0).toFixed(0);
+  return +activeContributionRules().reduce((s, r) => s + (r.amount || 0) * (perMonth[r.cadence] || 1), 0).toFixed(0);
 }
 
 function runFireSim() {
@@ -2743,24 +2754,75 @@ function nextPayDates(rule, throughISO) {
   return out;
 }
 
+// The lots a rule feeds, or [] when it is paused. One resolver for every
+// reader, and no fallback on the holding's NAME: a same-named fund in another
+// account is a different fund, and the two halves of a split share a name.
+// rule.lotIds (written by confirmSplit) lists the lots and ALL must still
+// exist; otherwise the rule's holdingId and, if that is one half of a US/Intl
+// pair, its mate (positionLots). A rule whose lots are gone is paused: it
+// accrues nothing and counts in no total. Undo brings a deleted holding back
+// under the same id, so the rule resumes by itself.
+function ruleLots(rule, list = holdings) {
+  if (Array.isArray(rule.lotIds) && rule.lotIds.length) {
+    const lots = rule.lotIds.map(id => list.find(x => x.id === id));
+    return lots.every(Boolean) ? lots : [];
+  }
+  return positionsIn(list).find(lots => lots.some(x => x.id === rule.holdingId)) || [];
+}
+const activeContributionRules = () => contributionRules.filter(r => ruleLots(r).length);
+
+// Each lot's share of what the rule pays: its share of the units now, or an
+// even split when there are none. Accrual and Ask's brief both read it.
+function lotWeights(lots) {
+  const qty = lots.map(l => Math.max(+l.quantity || 0, 0));
+  const total = qty.reduce((a, b) => a + b, 0);
+  return qty.map(q => total > 0 ? q / total : 1 / lots.length);
+}
+
+// Whole cents of `cents`, split by weights; the leftover cents go to the
+// largest remainders so the parts add up exactly.
+function splitCents(cents, weights) {
+  const raw = weights.map(w => cents * w);
+  const out = raw.map(Math.floor);
+  let left = cents - out.reduce((a, b) => a + b, 0);
+  raw.map((r, i) => [r - out[i], i]).sort((a, b) => b[0] - a[0] || a[1] - b[1])
+    .forEach(([, i]) => { if (left > 0) { out[i]++; left--; } });
+  return out;
+}
+
 function applyContributionRules() {
   const today = nyToday();
   let applied = 0;
   const summary = {};
   for (const rule of contributionRules) {
-    const h = holdings.find(x => x.id === rule.holdingId)
-           || holdings.find(x => x.name === rule.holdingName);
-    if (!h || !(h.price > 0) || !(rule.amount > 0)) continue;
+    const lots = ruleLots(rule);
+    // All or nothing: a lot without a price would take its share of the money
+    // and buy no units, so the rule waits (lastAppliedThrough stays) as it
+    // always has for a missing price.
+    if (!lots.length || !lots.every(l => l.price > 0) || !(rule.amount > 0)) continue;
+    // One lot: the rule's amount as it stands, as it always was. Several: whole
+    // cents, and an amount under one cent cannot be divided, so the rule waits.
+    const single = lots.length === 1;
+    const cents = Math.round(rule.amount * 100);
+    if (!single && cents < 1) continue;
     for (const date of nextPayDates(rule, today)) {
-      const units = +(rule.amount / h.price).toFixed(6);
-      h.quantity = +(h.quantity + units).toFixed(6);
-      transactions.push({
-        id: uid(), date, kind: 'contribution', holdingId: h.id, holdingName: h.name,
-        units, unitPrice: h.price, amount: rule.amount, source: 'auto-rule', estimated: true,
+      // Each contribution divides by the lots' CURRENT share of the units, which
+      // is the split ratio. With no units at all (a fresh, empty position) it
+      // divides evenly. A lot whose share rounds to 0 cents gets no row.
+      const shares = single ? [rule.amount] : splitCents(cents, lotWeights(lots)).map(c => c / 100);
+      lots.forEach((h, i) => {
+        if (!shares[i]) return;
+        const amount = shares[i];
+        const units = +(amount / h.price).toFixed(6);
+        h.quantity = +(h.quantity + units).toFixed(6);
+        transactions.push({
+          id: uid(), date, kind: 'contribution', holdingId: h.id, holdingName: h.name,
+          units, unitPrice: h.price, amount, source: 'auto-rule', estimated: true,
+        });
+        summary[h.name] = (summary[h.name] || 0) + units;
       });
       rule.lastAppliedThrough = date;
       applied++;
-      summary[h.name] = (summary[h.name] || 0) + units;
     }
   }
   if (applied > 0) {
@@ -2853,8 +2915,10 @@ function renderContributions() {
   const meta = document.getElementById('planContribMeta');
   if (meta) {
     const perMonth = monthlyContribFromRules();
+    const paused = contributionRules.length - activeContributionRules().length;
     meta.textContent = contributionRules.length
-      ? `${contributionRules.length} rule${contributionRules.length === 1 ? '' : 's'} · about ${fmt$0(perMonth)} a month`
+      ? `${contributionRules.length} rule${contributionRules.length === 1 ? '' : 's'} · about ${fmt$0(perMonth)} a month` +
+        (paused ? ` · ${paused} paused (holding not found)` : '')
       : 'None set up';
   }
   if (holdings.length === 0) return;
@@ -2875,14 +2939,14 @@ function renderContributions() {
     list.innerHTML = '<p style="font-size:13px;color:var(--text-secondary);margin:6px 0 10px;">No rules yet. Add one to auto-accrue payroll contributions (e.g. 401K) between statements.</p>';
   } else {
     list.innerHTML = contributionRules.map(r => {
-      const h = holdings.find(x => x.id === r.holdingId);
-      const orphan = !h && !holdings.some(x => x.name === r.holdingName);
+      const h = ruleLots(r)[0];
       return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
         <div style="min-width:0;">
           <div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.holdingName)}</div>
           <div style="font-size:12px;color:var(--text-secondary);">
-            ${fmt$(r.amount)} ${esc(CADENCE_LABELS[r.cadence] || r.cadence)} · next ${esc(ruleNextDate(r))}${h?.account ? ` · ${esc(h.account)}` : ''}
-            ${orphan ? ' · <span style="color:var(--danger,#dc2626);">holding missing — rule inactive</span>' : ''}
+            ${fmt$(r.amount)} ${esc(CADENCE_LABELS[r.cadence] || r.cadence)} · ${h
+              ? `next ${esc(ruleNextDate(r))}${h.account ? ` · ${esc(h.account)}` : ''}`
+              : '<span style="color:var(--danger,#dc2626);">Paused: holding not found</span>'}
           </div>
         </div>
         <button class="btn btn-ghost btn-icon" data-rule-del="${esc(r.id)}" title="Delete rule" aria-label="Delete rule for ${esc(r.holdingName)}">✕</button>
@@ -4167,7 +4231,16 @@ function weekMoney(holdingsArr, txns, ctx, dates) {
       noNewPrice.push({ h, since: px[n - 1].stamp });
       continue;
     }
-    priced.push({ h, vals: dates.map((_, i) => qty[i] * px[i].price),
+    // Reinvested-dividend rows inside (first close, last close]: the same rows
+    // weekUnitsAfter leaves out of the start, so their units are in the gain.
+    // Each is worth its units at the price they were bought at (import writes
+    // unitPrice; a row without one falls back to its amount, then the lot's price).
+    const divRows = (txns || []).filter(t => t.holdingId === h.id && t.kind === 'dividend' && +t.units > 0 &&
+      String(t.date).slice(0, 10) > dates[0] && String(t.date).slice(0, 10) <= dates[n - 1])
+      .map(t => ({ date: String(t.date).slice(0, 10),
+        value: +t.unitPrice > 0 ? t.units * t.unitPrice : +t.amount > 0 ? +t.amount : t.units * h.price }))
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    priced.push({ h, divRows, vals: dates.map((_, i) => qty[i] * px[i].price),
       flows: dates.map((d, i) => (i ? weekFlowIn(h, dates[i - 1], d, txns) : 0)),
       qty, stampFrom: px[0].stamp || null, stampTo: px[n - 1].stamp || null });
   }
@@ -4215,18 +4288,36 @@ function weekNoNewPrice(m) {
 }
 // A payout that went ex inside the window left the price, not his pocket:
 // named, never read as a loss (PLAN §3). Units held the day before ex.
+// `included` is the part of it that is IN the gain: the value of the 'dividend'
+// rows that brought units in, each dated on or after the ex-date it pays for
+// (a row cannot pay a payout that goes ex after it) and each spent once. From
+// the latest payout back, a payout draws on the rows dated on or after its
+// ex-date; one row can cover several payouts, a small one only part of one.
+// A shortfall under WEEK_DIV_TOL counts as covered: the row is units × the
+// price they were bought at, and between the payout and the statement that
+// price moves a few percent, so an exact match would leave a stray "excl. $3".
+const WEEK_DIV_TOL = 0.05;
 function weekPayout(r, ctx, dates) {
   const start = dates[0], end = dates[dates.length - 1];
-  let amount = 0, exDate = null;
-  if (!hasRealTicker(r.h)) return { amount, exDate };
-  for (const dv of ctx.divs[r.h.ticker.toUpperCase()] || []) {
-    if (dv.date <= start || dv.date > end) continue;
+  let amount = 0, exDate = null, included = 0;
+  if (!hasRealTicker(r.h)) return { amount, exDate, included };
+  const rows = (r.divRows || []).map(x => ({ ...x }));
+  const divs = (ctx.divs[r.h.ticker.toUpperCase()] || []).filter(dv => dv.date > start && dv.date <= end)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  for (const dv of divs) {
     const i = dates.findIndex(d => d >= dv.date);
-    const units = i > 0 ? r.qty[i - 1] : r.qty[0];
-    amount += dv.amount * units;
+    const total = dv.amount * (i > 0 ? r.qty[i - 1] : r.qty[0]);
+    amount += total;
     if (!exDate || dv.date > exDate) exDate = dv.date;
+    let need = total;
+    for (const row of rows) {
+      if (row.date < dv.date) continue;
+      const take = Math.min(row.value, need);
+      row.value -= take; need -= take;
+    }
+    included += need <= total * WEEK_DIV_TOL ? total : total - need;
   }
-  return { amount, exDate };
+  return { amount, exDate, included };
 }
 function weekLines(money, ctx, dates) {
   const start = dates[0], end = dates[dates.length - 1], n = dates.length;
@@ -4235,7 +4326,7 @@ function weekLines(money, ctx, dates) {
     const stamped = !!r.stampTo;
     const key = stamped ? 'acct\n' + (r.h.account || r.h.name) : r.h.name + '\n' + (r.h.account || '');
     const g = groups.get(key) || { name: weekLineName(r.h), account: r.h.account || null, gain: 0, added: 0,
-      payout: 0, exDate: null, from: null, to: null };
+      payout: 0, included: 0, exDate: null, from: null, to: null };
     const added = r.flows.reduce((a, b) => a + b, 0);
     g.gain += r.vals[n - 1] - r.vals[0] - added;
     g.added += added;
@@ -4245,6 +4336,7 @@ function weekLines(money, ctx, dates) {
     }
     const p = weekPayout(r, ctx, dates);
     g.payout += p.amount;
+    g.included += p.included;
     if (p.exDate && (!g.exDate || p.exDate > g.exDate)) g.exDate = p.exDate;
     groups.set(key, g);
   }
@@ -4256,7 +4348,7 @@ function weekLines(money, ctx, dates) {
   const rest = all.filter(g => !top.includes(g));
   return {
     lines: top.map(g => ({ name: g.name, account: g.account, gain: g.gain, added: g.added,
-      payout: g.payout > 0.005 ? { amount: g.payout, exDate: g.exDate } : null,
+      payout: g.payout > 0.005 ? { amount: g.payout, exDate: g.exDate, included: g.included } : null,
       pricedFrom: g.offWindow ? g.from : null, pricedTo: g.offWindow ? g.to : null })),
     // Its money added too: on Month the three lines said "net of $X added"
     // and Everything else did not, so the lines did not add up to the
@@ -4301,16 +4393,17 @@ function weekSleeves(holdingsArr, txns, ctx, dates, noPct) {
     const m = weekMoney(hs, txns, ctx, dates);
     if (!m.priced.length) continue;
     const byValue = m.priced.slice().sort((a, b) => b.vals[n - 1] - a.vals[n - 1]);
-    let payout = 0, exDate = null;
+    let payout = 0, included = 0, exDate = null;
     for (const r of m.priced) {
       const p = weekPayout(r, ctx, dates);
       payout += p.amount;
+      included += p.included;
       if (p.exDate && (!exDate || p.exDate > exDate)) exDate = p.exDate;
     }
     out.push({ key: s.key, label: s.label, names: [...new Set(byValue.map(r => weekShortName(r.h, s.key)))],
       startValue: m.startValue, endValue: m.endValue, added: m.added, gain: m.gain,
       pct: noPct || m.left.length ? null : m.pct,
-      payout: payout > 0.005 ? { amount: payout, exDate } : null });
+      payout: payout > 0.005 ? { amount: payout, exDate, included } : null });
   }
   return out;
 }
@@ -4967,12 +5060,23 @@ function weekPillsHtml(w) {
 }
 
 const WEEK_QUIET_WHY = 'No single reported cause. It moved with world markets.';
+// "incl. $X dividend reinvested" for the part a logged dividend row put in the
+// gain, "excl. $Y dividend" for the part that only left the price. A payout
+// with no `included` (an older cache) is all excluded: nothing says otherwise.
+function weekPayoutNotes(p) {
+  const inc = Math.min(Math.max(+p.included || 0, 0), p.amount), exc = p.amount - inc;
+  return [
+    ...(inc >= 0.005 ? [`incl. ${weekUsdPlain(inc)} dividend reinvested`] : []),
+    ...(exc >= 0.005 ? [`excl. ${weekUsdPlain(exc)} dividend`] : []),
+    `ex ${weekShort(p.exDate)}`,
+  ];
+}
 // One row per sleeve: name, its holdings on their own line, the week's
 // percentage and dollars; under it why it moved, from the note.
 function weekSleeveRowsHtml(w, note, bondYear) {
   return (w.sleeves || []).map(s => {
     const notes = [
-      ...(s.payout ? [`incl. ${weekUsdPlain(s.payout.amount)} dividend reinvested`, `ex ${weekShort(s.payout.exDate)}`] : []),
+      ...(s.payout ? weekPayoutNotes(s.payout) : []),
       s.added >= 0.5 ? `net of ${weekUsdPlain(s.added)} added` : s.added <= -0.5 ? `net of ${weekUsdPlain(s.added)} taken out` : null,
     ].filter(Boolean);
     const key = WEEK_SLEEVES.find(x => x.key === s.key)?.note;
@@ -5457,7 +5561,7 @@ function renderDriftSection() {
   const d = driftCheck(getSleeveTotals(), getSleeveTargetPcts(), tot, bandAbs, bandRel);
   if (!d.rows.length) return '';
 
-  const monthlyIn = monthlyContribution();
+  const monthlyIn = monthlyContribution(activeContributionRules());
   // Whole dollars, as everywhere else on the phone page (CPO, round 1).
   const usd0 = n => (Math.abs(n) < 0.5 ? '$0' : `${n > 0 ? '+' : '−'}${fmt$0(Math.abs(n))}`);
   let head;
@@ -5614,7 +5718,7 @@ const ASK_KEEP_TURNS = 30, ASK_HISTORY_TURNS = 10, ASK_OPEN_TURNS = 2;
 // Which shell asked, for the function's log line (`v=`), so "is the phone on
 // the new shell?" and "is anyone using Ask?" are log queries, not guesses.
 // Must equal sw.js VERSION — tests/ask.spec.js fails the build when they drift.
-const ASK_SHELL_VERSION = 'v1.13.2';
+const ASK_SHELL_VERSION = 'v1.13.3';
 let askBusy = false;
 let askAbort = null;               // the in-flight question's AbortController
 let askShowEarlier = false;
@@ -5781,8 +5885,8 @@ function askContext() {
   const acctTotals = getAccountTotals();
   const bandAbs = +targets.bandAbsPp || 5, bandRel = +targets.bandRelPct || 25;
   const rates = effectiveRates();
-  const monthlyIn = monthlyContribution();
-  const ruleFor = h => contributionRules.some(r => r.holdingId === h.id);
+  const monthlyIn = monthlyContribution(activeContributionRules());
+  const ruleFor = h => contributionRules.some(r => ruleLots(r).includes(h));
   const notLoaded = [];
 
   const priceSource = h => hasRealTicker(h) ? 'ticker'
@@ -5904,15 +6008,25 @@ function askContext() {
 
   // ── contributions ──
   const rules = contributionRules.map(r => {
-    const h = holdings.find(x => x.id === r.holdingId) || holdings.find(x => x.name === r.holdingName);
-    return { holding: h?.name || r.holdingName, account: h ? acctOf(h) : null,
-      sleeve: h ? getSleeve(h) : null, amount: r.amount,
+    const h = ruleLots(r)[0];
+    // Paused (its holding is gone): named, but no account, sleeve or next date,
+    // and no part of any total.
+    if (!h) return { holding: r.holdingName, account: null, sleeve: null, amount: r.amount,
+      cadence: CADENCE_LABELS[r.cadence] || r.cadence, paused: true, monthlyEquivalent: 0, nextDate: null };
+    // A rule on a fund split across sleeves pays each by its share of the units
+    // (the accrual's own weights): no one sleeve is claimed for the whole.
+    const lots = ruleLots(r), monthly = monthlyContribution([r]), w = lotWeights(lots), part = {};
+    lots.forEach((l, i) => { part[getSleeve(l)] = (part[getSleeve(l)] || 0) + monthly * w[i]; });
+    const split = Object.keys(part).length > 1;
+    return { holding: h.name, account: acctOf(h),
+      sleeve: split ? null : getSleeve(h), ...(split ? { sleeves: Object.fromEntries(Object.entries(part).map(([k, v]) => [k, r2(v)])) } : {}),
+      amount: r.amount,
       cadence: CADENCE_LABELS[r.cadence] || r.cadence,
-      monthlyEquivalent: r2(monthlyContribution([r])), nextDate: ruleNextDate(r) };
+      monthlyEquivalent: r2(monthly), nextDate: ruleNextDate(r) };
   });
   const bySleeveMonthly = {};
   for (const k of Object.keys(SLEEVE_CONFIG)) {
-    const sum = rules.filter(r => r.sleeve === k).reduce((s, r) => s + r.monthlyEquivalent, 0);
+    const sum = rules.reduce((s, r) => s + (r.sleeve === k ? r.monthlyEquivalent : r.sleeves?.[k] || 0), 0);
     if (sum > 0) bySleeveMonthly[k] = r2(sum);
   }
   const contributions = { monthlyTotal: r2(monthlyIn), rules, bySleeveMonthly };
