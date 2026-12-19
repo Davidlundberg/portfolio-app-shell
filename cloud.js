@@ -62,7 +62,10 @@ function setSyncMeta(patch) {
 // "newest change" and last-write-wins would push its stale copy over the
 // other device's edit.
 function noteLocalChange() {
-  setSyncMeta({ localDirty: true, localChangedAt: new Date().toISOString() });
+  // editId is the edit's identity: it only ever counts up and is kept with the
+  // rest of the sync meta, so it tells two edits apart where a timestamp cannot
+  // (the same millisecond, a clock that stepped back, a reload in between).
+  setSyncMeta({ localDirty: true, localChangedAt: new Date().toISOString(), editId: (syncMeta().editId || 0) + 1 });
   localChangeSeq++;
 }
 // Counts edits in this page's memory. cloudPushState tells "edited while I was
@@ -228,8 +231,29 @@ async function cloudSignOut() {
 }
 
 // ─── Data plane (owner-only RLS tables) ──────────────────────────────────────
+// lastSaved is also this push's identity: strictly increasing on this device
+// (never the same twice, whatever the clock does), and remembered in sync meta
+// with the edit it carries BEFORE the request goes out, so a write whose reply
+// never arrived — even across a reload — is recognised as ours when the cloud
+// shows it back (syncOnSignIn). Only the "Saved HH:MM" label, the Ask brief and
+// the disk mirror read lastSaved otherwise.
+let lastDocStamp = 0;
+const SENT_KEEP = 8;
 function stateDoc() {
-  return { holdings, targets, transactions, contributionRules, lastSaved: new Date().toISOString() };
+  const m = syncMeta();
+  const sent = m.sentDocs || [];
+  const last = sent.length ? Date.parse(sent[sent.length - 1].stamp) : 0;
+  lastDocStamp = Math.max(Date.now(), lastDocStamp + 1, last + 1);
+  const stamp = new Date(lastDocStamp).toISOString();
+  setSyncMeta({ sentDocs: [...sent, { stamp, edit: m.editId || 0 }].slice(-SENT_KEEP) });
+  return { holdings, targets, transactions, contributionRules, lastSaved: stamp };
+}
+// A save is settled: forget it and every older one. Saves still on the wire stay.
+function retireSent(stamp, { only = false } = {}) {
+  const sent = syncMeta().sentDocs || [];
+  const i = sent.findIndex(e => e.stamp === stamp);
+  if (i < 0) return;
+  setSyncMeta({ sentDocs: only ? sent.filter((_, j) => j !== i) : sent.slice(i + 1) });
 }
 
 // Guard a pulled doc before adopting it — a malformed doc must never nuke
@@ -326,25 +350,33 @@ async function pushStateOnce() {
   // the doc being sent.
   const seqAtStart = localChangeSeq;
   let data, error;
+  const doc = stateDoc();
   if (meta.knownCloudStamp) {
     // Compare-and-swap: only overwrite the cloud version this device last
     // saw. Zero rows back = the cloud moved underneath us — never blind-
     // overwrite; re-run the sync decision instead.
     ({ data, error } = await sb.from('portfolio_state')
-      .update({ doc: stateDoc() })
+      .update({ doc })
       .eq('user_id', cloudSession.user.id)
       .eq('updated_at', meta.knownCloudStamp)
       .select('updated_at'));
     if (!error && (!data || !data.length)) {
       console.warn('[cloud] push rejected — cloud moved; re-arbitrating');
+      retireSent(doc.lastSaved, { only: true });   // zero rows: this doc was never written
       // This push is the one in flight: the sync must not wait for it.
       lastPushOutcome = await syncOnSignIn({ fromPush: true }) || { did: null, ok: false };
+      // Nothing re-arbitrated (a sync was already running) and the edit is
+      // still unsent: say so, so the retry on return/foreground picks it up.
+      if (!lastPushOutcome.did && syncMeta().localDirty && !lastCloudError) {
+        setCloudIssue('the cloud changed while saving', 'save');
+        syncIssueChanged();
+      }
       return false;
     }
     data = data && data[0];
   } else {
     ({ data, error } = await sb.from('portfolio_state')
-      .upsert({ user_id: cloudSession.user.id, doc: stateDoc() })
+      .upsert({ user_id: cloudSession.user.id, doc })
       .select('updated_at').single());
   }
   if (error || !data) {
@@ -353,13 +385,15 @@ async function pushStateOnce() {
     syncIssueChanged();
     return false;
   }
-  clearCloudIssue();
-  syncIssueChanged();
-  lastSaved = new Date().toISOString();
   const quiet = localChangeSeq === seqAtStart;
+  // An edit made while this was on the wire is still unsent: an issue raised
+  // for it (its save met a sync already running) stays until that edit is saved.
+  if (quiet) { clearCloudIssue(); syncIssueChanged(); }
+  lastSaved = new Date().toISOString();
   if (quiet) unsaved = false;
   setSyncMeta({ knownCloudStamp: stampForward(data.updated_at), everSynced: true,
                 ...(quiet ? { localDirty: false } : {}) });
+  retireSent(doc.lastSaved);
   saveLocal();
   return true;
 }
@@ -370,7 +404,7 @@ async function cloudPullState(row) {
   if (row === undefined) row = await cloudFetchState();   // only callers with no row in hand (a bare pull)
   if (!row || !adoptDoc(row.doc, { keepNewerLocalPrices: true })) return false;
   unsaved = false;
-  setSyncMeta({ knownCloudStamp: row.updated_at, everSynced: true, localDirty: false });
+  setSyncMeta({ knownCloudStamp: row.updated_at, everSynced: true, localDirty: false, sentDocs: [] });   // the cloud copy won: nothing we sent is still pending
   saveLocal();
   // localStorage alone is not enough on a Mac: data/portfolio.json is the file
   // Claude, the MCP server, and Vertex read. Without this, a doc pulled from
@@ -442,6 +476,25 @@ async function syncOnSignIn({ retry = false, fromPush = false } = {}) {
     }
     if (!accepted) { readFailed('the cloud kept changing while reading', retry); return { did: null, ok: false }; }
     clearCloudIssue();
+    // A row this device wrote itself (its save committed but the reply never
+    // came, or this read was already under way when the save went out) is not
+    // another device's edit.
+    //  - An edit has happened since that doc was built (a different edit id,
+    //    never a comparison of times): its stamp becomes the one we know, so the
+    //    decision below sees the newer edit as the push it is, whatever either
+    //    clock says.
+    //  - No edit since: the row is still NOT recorded as known. The same edit id
+    //    does not prove THIS page holds that content (a second tab with older
+    //    holdings, or a disk write that failed before a reload, share it), so
+    //    the device is marked clean and the normal pull re-adopts the row.
+    //    Nothing awaits between here and that adoption, so no edit can slip in.
+    const m0 = syncMeta();
+    const own = row && row.doc && (m0.sentDocs || []).find(e => e.stamp === row.doc.lastSaved);
+    if (own) {
+      if (m0.localDirty && (m0.editId || 0) === own.edit) setSyncMeta({ localDirty: false, everSynced: true });
+      else if (m0.localDirty) setSyncMeta({ knownCloudStamp: row.updated_at, everSynced: true });
+      retireSent(own.stamp);
+    }
     const meta = syncMeta();
     const dec = syncDecision({
       cloudStamp: row ? row.updated_at : null,
@@ -477,7 +530,8 @@ async function syncOnSignIn({ retry = false, fromPush = false } = {}) {
       renderCloudButton();
       return { did, ok: false };
     }
-    if (did === 'push' && !ok && !lastCloudError) setCloudIssue('the cloud changed while saving', 'save');
+    // Only while an edit is really still unsent: a late reply may have made it clean.
+    if (did === 'push' && !ok && !lastCloudError && syncMeta().localDirty) setCloudIssue('the cloud changed while saving', 'save');
     applyContributionRules();
     render();
     renderTargetInputs();
@@ -489,7 +543,7 @@ async function syncOnSignIn({ retry = false, fromPush = false } = {}) {
       if (!retry && (syncMeta().localDirty || lastCloudError)) {
         toast('Your edits are safe on this device but not backed up yet.', 6000);
       }
-    } else if (did) {
+    } else if (did && !syncMeta().localDirty) {
       toast('Portfolio synced ✓');
     }
     return { did, ok };
