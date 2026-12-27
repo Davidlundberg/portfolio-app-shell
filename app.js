@@ -894,11 +894,12 @@ function importCSV(event) {
       // csvAccount is the label exactly as the file had it. The account the row
       // lands in is decided in reconcileImportRows, and can change while he looks.
       const csvAccount = accountRaw.trim();
+      const priceDp = (priceRaw.match(/\.(\d+)/)?.[1] || '').length;
       return {
         _row: idx + 1 + (looksLikeHeader ? 1 : 0),
         name, ticker, type, csvAccount, account: csvAccount,
         quantity: isNaN(qty) ? 0 : qty,
-        price: (isNaN(price) || price < 0) ? 0 : price,
+        price: (isNaN(price) || price < 0) ? 0 : price, priceDp,
         status, statusMsg,
       };
     }).filter(r => !(r.status === 'err' && !r.name && r.quantity === 0));
@@ -969,7 +970,7 @@ function reconcileImportRows() {
       || r.csvAccount;
     r.matchIds = findImportMatch(r)?.ids || null;
     r.applyQty = r.quantity; r.applyPrice = r.price;
-    r.oldQty = null; r.elsewhere = null; r.groupRows = null; r.countedWith = null;
+    r.oldQty = null; r.elsewhere = null; r.groupRows = null; r.countedWith = null; r.applyDp = null;
   });
 
   // One position can arrive as several rows: Fidelity lists a symbol twice when
@@ -989,7 +990,9 @@ function reconcileImportRows() {
     if (rows.length < 2) return;
     const [first, ...rest] = rows;
     first.applyQty = +rows.reduce((sum, r) => sum + r.quantity, 0).toFixed(6);
-    first.applyPrice = first.price > 0 ? first.price : (rows.find(r => r.price > 0)?.price || 0);
+    const priced = first.price > 0 ? first : rows.find(r => r.price > 0);
+    first.applyPrice = priced?.price || 0;
+    first.applyDp = priced?.priceDp;
     first.groupRows = rows.map(r => r._row);
     rest.forEach(r => { r.countedWith = first._row; });
   });
@@ -1004,7 +1007,17 @@ function reconcileImportRows() {
     if (r.matchIds) {
       r.oldQty = r.matchIds.reduce((s, mid) =>
         s + (holdings.find(x => x.id === mid)?.quantity || 0), 0);
-      if (Math.abs(r.oldQty - r.applyQty) < 1e-9) {
+      const lots = r.matchIds.map(mid => holdings.find(x => x.id === mid)).filter(Boolean);
+      if (Math.abs(r.oldQty - r.applyQty) < 1e-9 && importNewPrice(r, lots)) {
+        // Fmt to the file's own decimals, so two different prices never read the same.
+        const money = n => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD',
+          minimumFractionDigits: 2, maximumFractionDigits: Math.min(Math.max(r.applyDp ?? r.priceDp, 2), 6) }).format(n);
+        r.mode = 'price';
+        const was = money(lots[0].price), is = money(r.applyPrice);
+        // Lots that disagree have no one old price to show.
+        const oneOld = lots.every(h => h.price === lots[0].price) && was !== is;
+        r.statusMsg = `New price: ${oneOld ? `${was} → ` : ''}${is}${rowsNote}`;
+      } else if (Math.abs(r.oldQty - r.applyQty) < 1e-9) {
         r.mode = 'same';
         r.statusMsg = `No change${rowsNote}`;
       } else {
@@ -1028,6 +1041,15 @@ function reconcileImportRows() {
       r.statusMsg = `Already held in ${where.join(' and ')} — add as a second position?${rowsNote}`;
     }
   });
+}
+
+// A file price is only as new as the file: taken for holdings the app cannot
+// quote itself (typed by hand, or estimated from a proxy), never over a live
+// quote. A difference the file's decimals cannot show is not one.
+function importNewPrice(r, lots) {
+  if (!(r.applyPrice > 0) || !lots.length || !lots.every(h => isManualPrice(h) || proxyEntryFor(h))) return false;
+  const step = 0.5 * 10 ** -(r.applyDp ?? r.priceDp);
+  return lots.some(h => Math.abs(h.price - r.applyPrice) > step + 1e-9);
 }
 
 const importHeldBack = r => !!r.elsewhere && !r.addAnyway;
@@ -1079,7 +1101,7 @@ function renderImportPreview() {
   const errRows  = importRows.filter(r => r.status === 'err');
   const heldBack = importRows.filter(importHeldBack);
   const adds     = importRows.filter(r => r.mode === 'add' && r.status !== 'err' && !importHeldBack(r));
-  const updates  = importRows.filter(r => r.mode === 'update');
+  const updates  = importRows.filter(r => r.mode === 'update' || r.mode === 'price');
   const merged   = importRows.filter(r => r.countedWith);
   const sames    = importRows.filter(r => r.mode === 'same' && !r.countedWith);
   // A group of rows is ONE change, carried by its first row.
@@ -1168,6 +1190,22 @@ function importAccountMapHTML() {
   }).join('');
 }
 
+// A price alone: every lot of the position takes it. No ledger row and no
+// quantity touched (the ratio split's rounding could move units).
+function applyPriceUpdate(ids, price) {
+  const now = new Date().toISOString();
+  let changed = 0;
+  for (const h of ids.map(mid => holdings.find(x => x.id === mid)).filter(Boolean)) {
+    if (h.price === price) continue;
+    if (proxyEntryFor(h)) h.calibration = { date: now, nav: price };
+    h.price = price;
+    h.updated = now;
+    changed++;
+  }
+  priceLanded(ids);
+  return changed;
+}
+
 // Apply a new total quantity across one or more holding rows (a split pair
 // gets the total distributed by its current ratio), recording ledger
 // adjustments so TWR stays honest. Returns how many rows actually changed.
@@ -1201,6 +1239,7 @@ function applyQuantityUpdate(ids, newTotalQty, { price = null, source = 'manual'
     h.updated = now;
     changed++;
   });
+  if (price > 0) priceLanded(ids);
   return changed;
 }
 
@@ -1208,6 +1247,10 @@ function confirmImport() {
   let added = 0, updated = 0;
   importRows.filter(r => r.status !== 'err').forEach(r => {
     if (r.mode === 'same' || importHeldBack(r)) return;
+    if (r.mode === 'price') {
+      if (applyPriceUpdate(r.matchIds, r.applyPrice)) updated++;
+      return;
+    }
     if (r.mode === 'update') {
       // Distributing across rows[] handles both a single match and a split
       // pair; keep the existing rows' account/type/sleeve — the CSV only
@@ -1410,6 +1453,7 @@ function saveEdit(id) {
     // The price's age is what the stale badge reads: only a price he typed,
     // or a share count he changed, resets it — not a rename.
     if (touched('ep') || qtyDelta !== 0) h.updated = now;
+    if (touched('ep') && price > 0) priceLanded([h.id]);
     // A manually entered price on a proxy-tracked fund is a real NAV — recalibrate.
     if (priceChanged && price > 0 && proxyEntryFor(h)) {
       h.calibration = { date: now, nav: price };
@@ -1600,9 +1644,19 @@ function sekDecomposition() {
 // value change minus external flows in the window, so a payroll contribution
 // doesn't masquerade as growth. Per-device by design (localStorage).
 const LAST_LOOK_KEY = 'portfolio_last_look';
-let lastLookDone = false;
-// The look the chip compared against. Kept because the stored stamp is
-// overwritten with THIS visit straight after, and Ask answers the same question.
+// Six hours between looks, and six hidden before a resumed app is a new visit.
+const NEW_VISIT_MS = 6 * 3600000;
+function readLook() {
+  try { return JSON.parse(localStorage.getItem(LAST_LOOK_KEY)); } catch { return null; }
+}
+// One visit: the previous look, read once at its start. The chip waits for
+// fresh prices (`fresh`, set by refreshAllPrices) and for the boot sync —
+// before them it compares the last visit's value with that same cached value —
+// and is then frozen (`done`).
+let visit = { no: 0, start: Date.now(), prev: readLook(), fresh: false, done: false };
+// The look the chip compared against, with the figures it showed. Kept because
+// the stored stamp is overwritten with THIS visit straight after, and Ask
+// answers the same question.
 let lastLookPrev = null;
 
 // Change since a previous look, minus what was paid in since.
@@ -1614,15 +1668,17 @@ function sinceLook(prev) {
 }
 
 function renderLastLookChip() {
-  if (lastLookDone || !holdings.length || !(total() > 0)) return;
+  if (visit.done || !visit.fresh || !holdings.length || !(total() > 0)) return;
+  if (typeof cloudBootSettled !== 'undefined' && !cloudBootSettled) return;
+  if (document.getElementById('authGate')?.style.display === 'flex') return;   // not seen yet
   const el = document.getElementById('sinceLastLook');
   if (!el) return;
-  lastLookDone = true; // computed once per visit, against the previous look
-  let prev = null;
-  try { prev = JSON.parse(localStorage.getItem(LAST_LOOK_KEY)); } catch { /* ignore */ }
-  if (prev && prev.value > 0 && Date.now() - prev.ts > 6 * 3600000) {
-    lastLookPrev = prev;
-    const { flowsIn: flowsSince, delta } = sinceLook(prev);
+  visit.done = true; // computed once per visit, against the previous look
+  const prev = visit.prev;
+  if (prev && prev.value > 0 && visit.start - prev.ts > NEW_VISIT_MS) {
+    const look = sinceLook(prev);
+    lastLookPrev = { ...prev, look, now: total() };
+    const { flowsIn: flowsSince, delta } = look;
     const pct = Math.abs(delta / prev.value * 100);
     const sign = delta >= 0 ? '+' : '−';
     const when = new Date(prev.ts).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
@@ -1633,14 +1689,32 @@ function renderLastLookChip() {
   noteLook();
 }
 
+// The baseline moves only once this visit has made its comparison (which needs
+// fresh prices): an offline visit, or one left before then, does not use it up.
 function noteLook() {
-  if (!holdings.length || !(total() > 0)) return;
+  if (!visit.done || !holdings.length || !(total() > 0)) return;
   localStorage.setItem(LAST_LOOK_KEY, JSON.stringify({
     ts: Date.now(), date: nyToday(), value: total(),
   }));
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden) noteLook(); });
+// An installed phone app is mostly resumed, not reloaded.
+function startVisit() {
+  visit = { no: visit.no + 1, start: Date.now(), prev: readLook(), fresh: false, done: false };
+  lastLookPrev = null;
+  const el = document.getElementById('sinceLastLook');
+  if (el) { el.textContent = ''; el.className = 'total-updated'; }
+  refreshAllPrices({ silent: true }).catch(() => {});
+}
+let hiddenAt = null;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt ??= Date.now(); noteLook(); return; }
+  const away = hiddenAt == null ? 0 : Date.now() - hiddenAt;
+  hiddenAt = null;
+  if (away >= NEW_VISIT_MS) startVisit();
+});
 window.addEventListener('pagehide', noteLook);
+// Back online with nothing priced: do not wait for the 15-minute timer.
+window.addEventListener('online', () => { if (pricesDown) refreshAllPrices({ silent: true }).catch(() => {}); });
 
 // ─── Update Positions panel ──────────────────────────────────────────────────
 // One compact editor per account: every position is a single line with a big
@@ -1801,6 +1875,33 @@ function askPrefill(question, src = 'insight') {
 // prices, failed refreshes, and overdue proxy calibrations — each one tap
 // from its fix.
 let lastRefreshFailures = new Set(); // holding ids, set by refreshAllPrices
+let notUpdated = 0;      // positions the last refresh could not price
+// Set while the last refresh reached no price source at all:
+// { from: ms of the oldest price among those positions | null, positions }.
+let pricesDown = null;
+
+// The oldest price among these holdings, ms; null when none says.
+function oldestPrice(ids) {
+  const stamps = holdings.filter(h => ids.has(h.id)).map(h => Date.parse(h.updated)).filter(Number.isFinite);
+  return stamps.length ? Math.min(...stamps) : null;
+}
+let landed = null;   // lots priced while a refresh is running: { ids, network }
+// A price landed (fetched) or was typed for these lots: their position is no
+// longer "not updated". Only a network answer, or nothing left failing, ends
+// "prices not updated".
+function priceLanded(ids, { network = false } = {}) {
+  if (landed) { ids.forEach(id => landed.ids.add(id)); landed.network ||= network; }
+  if (!lastRefreshFailures.size && !pricesDown) return;
+  ids.forEach(id => lastRefreshFailures.delete(id));
+  notUpdated = positionsIn(holdings).filter(lots => lots.some(x => lastRefreshFailures.has(x.id))).length;
+  if (pricesDown) {
+    if (network) lastRefreshed = new Date();
+    pricesDown = network || !notUpdated ? null
+      : { from: oldestPrice(lastRefreshFailures), positions: notUpdated };
+  }
+  renderAttentionStrip();
+  updateRefreshLabel();
+}
 
 function attentionItems() {
   const items = [];
@@ -1819,11 +1920,14 @@ function attentionItems() {
     raised.add(id);
     items.push({ id, label: `${h.name}: ${label}`, kind: 'price' });
   };
+  // Nothing could be reached: one chip for it, not one per holding.
+  const allDown = pricesDown && pricesDown.positions > 1;
+  if (allDown) items.push({ id: '__prices', kind: 'prices', label: 'Prices not updated — tap to try again' });
   for (const h of holdings) {
     const age = h.updated ? Math.floor((now - new Date(h.updated)) / 86400000) : null;
     if (!(h.price > 0)) {
       raise(h, 'no price');
-    } else if (lastRefreshFailures.has(h.id)) {
+    } else if (!allDown && lastRefreshFailures.has(h.id)) {
       raise(h, 'refresh failed');
     } else if (isManualPrice(h) && age != null && age >= 7) {
       raise(h, `manual price ${age}d old`);
@@ -1839,7 +1943,8 @@ function attentionItems() {
   }
   if (typeof cloudSyncIssue === 'function') {
     const err = cloudSyncIssue();
-    if (err) items.push({ id: '__sync', kind: 'sync', label: `Cloud sync failing — ${err}` });
+    if (err) items.push({ id: '__sync', kind: 'sync',
+      label: err === CLOUD_READ_SENTENCE ? err : `Cloud sync failing — ${err}` });
   }
   return items;
 }
@@ -1863,7 +1968,12 @@ function renderAttentionStrip() {
         askPrefill('How concentrated am I in my employer, counting what my funds hold?');
         return;
       }
+      if (id === '__prices') { refreshAllPrices(); return; }
       if (id === '__sync') {
+        if (typeof cloudOffline !== 'undefined' && cloudOffline) {
+          toast(CLOUD_READ_SENTENCE + ' Your edits are kept here and sync when it is back, unless another device saved a newer copy.', 8000);
+          return;
+        }
         toast('Cloud sync is failing — your edits are safe locally but not backed up. ' +
               (typeof cloudSyncIssue === 'function' ? (cloudSyncIssue() || '') : ''), 8000);
         return;
@@ -1910,6 +2020,7 @@ function saveQuickPrice(id, deliberate = false) {
       if (val > 0 && proxyEntryFor(h)) h.calibration = { date: now, nav: val };
     }
     if (lots.length) markUnsaved();
+    if (val > 0) priceLanded(lots.map(h => h.id));
   }
   quickPriceId = null;
   render();
@@ -2516,6 +2627,7 @@ async function refreshHoldingPrice(id) {
       const x = holdings.includes(l) ? l : holdings.find(y => y.id === l.id);
       if (x) { x.price = price; x.updated = now; }
     }
+    priceLanded(lots.map(l => l.id), { network: hasTicker || !!proxyEntryFor(h) || !matchesNavTable(h) });
     render();
     toast(`${h.name} ${label} → ${fmt$(price)}`);
     await persistMarketData();   // a fetched price is not an edit — see persistMarketData
@@ -2542,6 +2654,11 @@ async function refreshAllPrices({ silent = false } = {}) {
   });
   if (!fetchable.length) {
     refreshing = false;
+    if (pricesDown || notUpdated) {
+      pricesDown = null; notUpdated = 0; lastRefreshFailures = new Set();
+      setRefreshProgress('');
+      renderAttentionStrip();
+    }
     if (!silent) toast('No fetchable tickers found.');
     return;
   }
@@ -2554,8 +2671,12 @@ async function refreshAllPrices({ silent = false } = {}) {
   setRefreshProgress(`updating prices 0/${fetchable.length}…`);
 
   let updated = 0, failed = 0;
-  const failedTickers = [];
-  const failedIds = new Set();
+  // Lookups that needed the network. The static NAV table answers offline, so
+  // it proves nothing about the connection.
+  let netOk = 0, netFailed = 0;
+  const visitNo = visit.no;
+  const missed = [];
+  const during = landed = { ids: new Set(), network: false };
   for (const f of fetchable) {
     const hasRealTicker = f.ticker && f.ticker.toUpperCase() !== 'N/A';
     const lookup = (hasRealTicker ? f.ticker : f.name).toUpperCase();
@@ -2563,6 +2684,8 @@ async function refreshAllPrices({ silent = false } = {}) {
                  : proxyEntryFor(f) ? await fetchProxyNav(f)
                  : matchesNavTable(f) ? fetchFromNavTable(f.name)
                  : await fetchYahoo(lookup);
+    const net = useAvanza(f) || !!proxyEntryFor(f) || !matchesNavTable(f);
+    if (net && price !== null) netOk++;
     // Boot runs this refresh and the sign-in sync side by side, so a pull can
     // replace `holdings` while a fetch is in flight. Land the price on the
     // holding that is live now; writing it onto the object the loop started
@@ -2578,8 +2701,7 @@ async function refreshAllPrices({ silent = false } = {}) {
       updated++;
     } else if (price === null) {
       failed++;
-      failedTickers.push(lookup);
-      ids.forEach(id => failedIds.add(id));
+      missed.push({ ids, lookup, net });
     }
     setRefreshProgress(`updating prices ${updated + failed}/${fetchable.length}…`);
     render();
@@ -2587,15 +2709,37 @@ async function refreshAllPrices({ silent = false } = {}) {
 
   btn.disabled = false; btn.removeAttribute('aria-busy');
 
+  // A lot priced or typed while this ran is not a failure of this run.
+  landed = null;
+  const misses = missed.filter(m => !m.ids.some(id => during.ids.has(id)));
+  const failedIds = new Set(misses.flatMap(m => m.ids));
+  failed = misses.length;
+  netFailed = misses.filter(m => m.net).length;
   lastRefreshFailures = failedIds;
+  notUpdated = failed;
+  const allDown = netFailed > 0 && netOk === 0 && !during.network;
+  if (allDown) {
+    // lastRefreshed stays: these prices are as old as they were.
+    pricesDown = { from: oldestPrice(failedIds), positions: failed };
+  } else {
+    pricesDown = null;
+    lastRefreshed = new Date();
+  }
   renderAttentionStrip();
-  lastRefreshed = new Date();
   updateRefreshLabel();
+  // Prices that landed for this visit (not one that started mid-refresh).
+  // Not on a lone quote among failures: the chip freezes, so wait for more.
+  if (netOk > 0 && netOk >= netFailed && visit.no === visitNo) {
+    visit.fresh = true;
+    renderLastLookChip();
+  }
 
   if (!silent) {
-    const msg = failed === 0
+    const msg = allDown
+      ? 'Prices not updated — no price source could be reached.'
+      : failed === 0
       ? `Updated ${updated} prices ✓`
-      : `Updated ${updated} ✓  |  Failed: ${failedTickers.join(', ')} — enter manually`;
+      : `Updated ${updated} ✓  |  Failed: ${misses.map(m => m.lookup).join(', ')} — enter manually`;
     toast(msg, 5000);
   }
 
@@ -2612,6 +2756,8 @@ async function refreshAllPrices({ silent = false } = {}) {
   // stamped mid-refresh changes the pension's line); write it now, with the
   // prices this refresh ended on (Drop 2 round 2).
   if (weekCharts) renderWeekCard();
+  // A new visit began while this ran: it still needs its own prices.
+  if (visit.no !== visitNo) await refreshAllPrices({ silent: true });
 }
 
 // ─── Refresh label ("prices just now / X min ago") ───────────────────────────
@@ -2620,9 +2766,18 @@ async function refreshAllPrices({ silent = false } = {}) {
 function updateRefreshLabel() {
   const el = document.getElementById('lastRefreshedLabel');
   // Mid-refresh the line shows progress; the minute timer must not cover it.
-  if (!el || !lastRefreshed || document.getElementById('btnRefreshAll')?.getAttribute('aria-busy') === 'true') return;
+  if (!el || document.getElementById('btnRefreshAll')?.getAttribute('aria-busy') === 'true') return;
+  if (pricesDown) {
+    const d = pricesDown.from == null ? null : new Date(pricesDown.from);
+    el.textContent = 'prices not updated' + (!d ? '' : ' · from ' + (d.toDateString() === new Date().toDateString()
+      ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+      : d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })));
+    return;
+  }
+  if (!lastRefreshed) { el.textContent = ''; return; }
   const mins = Math.round((Date.now() - lastRefreshed) / 60000);
-  el.textContent = mins < 1 ? 'prices just now' : `prices ${mins} min ago`;
+  el.textContent = (mins < 1 ? 'prices just now' : `prices ${mins} min ago`) +
+    (notUpdated ? ` · ${notUpdated} not updated` : '');
 }
 function setRefreshProgress(text) {
   const el = document.getElementById('lastRefreshedLabel');
@@ -4354,7 +4509,8 @@ function weekLines(money, ctx, dates) {
     // and Everything else did not, so the lines did not add up to the
     // headline's figure (QA, Drop 2 round 1).
     rest: rest.length ? { gain: rest.reduce((s, g) => s + g.gain, 0), count: rest.length,
-      added: rest.reduce((s, g) => s + g.added, 0), payout: rest.reduce((s, g) => s + g.payout, 0) } : null,
+      added: rest.reduce((s, g) => s + g.added, 0), payout: rest.reduce((s, g) => s + g.payout, 0),
+      included: rest.reduce((s, g) => s + weekPayoutSplit({ amount: g.payout, included: g.included }).inc, 0) } : null,
     // Every line priced on its own dates (the pension), not only the top three:
     // the sleeve rows mix it with funds priced on the window's closes, so the
     // card says it once under them.
@@ -4683,10 +4839,14 @@ function askWeek(facts, r2, plan) {
     you: you(w.you, w), ...caveats(w),
     market: market(w.strip),
     moved: (w.lines || []).map(l => ({ holding: l.name, changeNetOfMoneyAdded: r2(l.gain), moneyAdded: r2(l.added),
-      payout: l.payout ? { amount: r2(l.payout.amount), exDate: l.payout.exDate } : null,
+      payout: l.payout ? { amount: r2(l.payout.amount), exDate: l.payout.exDate,
+        inGain: r2(weekPayoutSplit(l.payout).inc), notInGain: r2(weekPayoutSplit(l.payout).exc) } : null,
       pricedFrom: l.pricedFrom, pricedTo: l.pricedTo })),
     everythingElse: w.rest ? { changeNetOfMoneyAdded: r2(w.rest.gain), moneyAdded: r2(w.rest.added ?? null),
-      holdings: w.rest.count, payouts: r2(w.rest.payout) } : null,
+      holdings: w.rest.count, payouts: r2(w.rest.payout),
+      // Absent from facts cached before v1.13.4: omitted, not guessed.
+      ...(w.rest.included == null ? {} : { payoutsInGain: r2(w.rest.included),
+        payoutsNotInGain: r2(w.rest.payout - w.rest.included) }) } : null,
     notPriced: w.left || [],
     // The card's sleeve rows and pills (v1.13.0), so Ask quotes the figures he sees.
     ...(Array.isArray(w.sleeves) ? { bySleeve: w.sleeves.map(s => ({ sleeve: s.label, holdings: s.names,
@@ -5063,8 +5223,12 @@ const WEEK_QUIET_WHY = 'No single reported cause. It moved with world markets.';
 // "incl. $X dividend reinvested" for the part a logged dividend row put in the
 // gain, "excl. $Y dividend" for the part that only left the price. A payout
 // with no `included` (an older cache) is all excluded: nothing says otherwise.
+function weekPayoutSplit(p) {
+  const inc = Math.min(Math.max(+p.included || 0, 0), p.amount);
+  return { inc, exc: p.amount - inc };
+}
 function weekPayoutNotes(p) {
-  const inc = Math.min(Math.max(+p.included || 0, 0), p.amount), exc = p.amount - inc;
+  const { inc, exc } = weekPayoutSplit(p);
   return [
     ...(inc >= 0.005 ? [`incl. ${weekUsdPlain(inc)} dividend reinvested`] : []),
     ...(exc >= 0.005 ? [`excl. ${weekUsdPlain(exc)} dividend`] : []),
@@ -5259,10 +5423,11 @@ function renderWeekCard() {
     // session, so maybeRefreshWeek has one in flight: every weekly first open
     // after Friday's close read "Not refreshed yet", as if he had to act,
     // while the card was refreshing itself (CPO, Drop 2 round 3).
-    const why = weekFailedAt ? "Couldn't refresh" : !weekCanFetch() ? 'Sign in with ☁ to refresh' : 'Updating…';
+    const why = weekFailedAt ? "Couldn't refresh" : !weekCanFetch() ? (typeof cloudOffline !== 'undefined' && cloudOffline ? 'Needs a connection to refresh' : 'Sign in with ☁ to refresh') : 'Updating…';
     status = `${why} · closes to ${weekShort(facts.asOf)}`;
   } else if (!head1) {
-    status = !facts && !weekCanFetch() ? "Sign in with ☁ to load the week's closes."
+    status = !facts && !weekCanFetch() ? (typeof cloudOffline !== 'undefined' && cloudOffline
+        ? "The week's closes need a connection." : "Sign in with ☁ to load the week's closes.")
       : weekFailedAt && !facts ? 'Market closes are unavailable right now — trying again shortly.'
       : w && w.key === 'epoch' ? `Not enough history since ${weekShort(LEDGER_EPOCH)} yet.` : 'Loading the week’s closes…';
   }
@@ -5718,7 +5883,7 @@ const ASK_KEEP_TURNS = 30, ASK_HISTORY_TURNS = 10, ASK_OPEN_TURNS = 2;
 // Which shell asked, for the function's log line (`v=`), so "is the phone on
 // the new shell?" and "is anyone using Ask?" are log queries, not guesses.
 // Must equal sw.js VERSION — tests/ask.spec.js fails the build when they drift.
-const ASK_SHELL_VERSION = 'v1.13.3';
+const ASK_SHELL_VERSION = 'v1.13.4';
 let askBusy = false;
 let askAbort = null;               // the in-flight question's AbortController
 let askShowEarlier = false;
@@ -5897,8 +6062,10 @@ function askContext() {
   // The over-cap attention label is the one place an engine embeds the
   // employer's name; it goes out with the name replaced, never verbatim.
   const emp = employerExposure();
-  const attention = attentionItems().map(it => it.kind === 'risk' && emp
-    ? it.label.split(emp.name).join('Employer') : it.label);
+  const attention = attentionItems().map(it => it.kind === 'prices'
+    ? 'Prices not updated: the last refresh reached no price source' +
+      (pricesDown.from == null ? '' : ` — the oldest price is from ${nyToday(new Date(pricesDown.from))}`)
+    : it.kind === 'risk' && emp ? it.label.split(emp.name).join('Employer') : it.label);
   const ages = held.map(h => ageDays(h.updated)).filter(a => a != null);
   const divDates = held.map(h => day(h.dividends?.updated)).filter(Boolean).sort();
   const snaps = historyData?.snapshots || [];
@@ -6175,10 +6342,11 @@ function askContext() {
   }
 
   // ── since last look ── the home screen's own line, against the same earlier
-  // visit. Read from memory: the stored stamp already belongs to this visit.
-  const look = lastLookPrev && sinceLook(lastLookPrev);
+  // visit, with the figures the chip froze. Read from memory: the stored stamp
+  // already belongs to this visit. Null until the chip has compared.
+  const look = lastLookPrev && (lastLookPrev.look || sinceLook(lastLookPrev));
   const sinceLastLook = look ? { date: lastLookPrev.date, valueThen: r2(lastLookPrev.value),
-    valueChange: r2(tot - lastLookPrev.value), flowsIn: r2(look.flowsIn), changeExFlows: r2(look.delta) } : null;
+    valueChange: r2((lastLookPrev.now ?? tot) - lastLookPrev.value), flowsIn: r2(look.flowsIn), changeExFlows: r2(look.delta) } : null;
 
   // ── fx ──
   const sek = sekDecomposition();
@@ -6432,7 +6600,9 @@ function renderAskState() {
   const signedOut = known && !cloudReady();
   send.disabled = askBusy || signedOut;
   send.textContent = askBusy ? '…' : 'Ask';
-  document.getElementById('askSignin').style.display = signedOut ? '' : 'none';
+  const offline = typeof cloudOffline !== 'undefined' && cloudOffline;
+  document.getElementById('askSignin').style.display = signedOut && !offline ? '' : 'none';
+  document.getElementById('askOffline').style.display = signedOut && offline ? '' : 'none';
   document.getElementById('askClear').style.display = askThread.length ? '' : 'none';
   // Starters stay whenever he can ask, thread or not; signed out they would
   // only fill a box he cannot send.

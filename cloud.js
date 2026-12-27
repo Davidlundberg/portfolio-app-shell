@@ -81,7 +81,38 @@ function stampForward(s) {
 }
 
 // ─── Client bootstrap ────────────────────────────────────────────────────────
-function cloudReady() { return !!(sb && cloudSession); }
+function cloudReady() { return !!(sb && cloudSession && !cloudOffline); }
+
+// Phone shell only: a session is stored for THIS app but could not be renewed
+// (no connection, or the library never loaded). Not a sign-out: the device's
+// copy stays on screen, and nothing is read or written until it renews.
+let cloudOffline = false;
+const SESSION_KEY = 'sb-portfolio-auth';
+// Set by a sign-out until the stored session is gone. Offline, the library's
+// signOut() keeps it, and an offline reload would read it as "unreachable".
+const SIGNED_OUT_KEY = 'portfolio_signed_out';
+// Sign-outs and refusals so far. Whatever began before one must not set the
+// session or lift the gate after it.
+let signOuts = 0;
+function dropStoredSession() {
+  for (const k of [SESSION_KEY, SESSION_KEY + '-user', SESSION_KEY + '-code-verifier', SIGNED_OUT_KEY]) {
+    localStorage.removeItem(k);
+  }
+}
+function hasStoredSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY));
+    return !!(s && s.access_token && s.refresh_token && s.expires_at);
+  } catch { return false; }
+}
+
+// app.js holds the "since you last looked" chip until the boot sync has
+// settled, either way.
+let cloudBootSettled = false;
+function settleBoot() {
+  cloudBootSettled = true;
+  if (typeof renderLastLookChip === 'function') renderLastLookChip();
+}
 
 // Sync health: the needs-attention strip surfaces this so a silently failing
 // backup can never go unnoticed for weeks.
@@ -102,7 +133,12 @@ function syncIssueChanged() {
 }
 
 async function initCloud() {
-  if (typeof window.supabase === 'undefined') return false; // CDN unreachable; local mode unaffected
+  if (localStorage.getItem(SIGNED_OUT_KEY)) dropStoredSession();
+  if (typeof window.supabase === 'undefined') {   // CDN unreachable; local mode unaffected
+    cloudOffline = IS_SHELL && hasStoredSession();
+    return false;
+  }
+  try { sessionStorage.removeItem(LIB_RELOAD_KEY); } catch { /* nothing to clear */ }
   if (!sb) {
     // detectSessionInUrl: a magic-link redirect lands here with tokens in the
     // URL fragment; the client consumes them into a session and scrubs the URL.
@@ -112,16 +148,31 @@ async function initCloud() {
     // would sign them out). The portfolio always demands its own sign-in.
     sb = window.supabase.createClient(CLOUD_URL, CLOUD_KEY, {
       auth: {
-        storageKey: 'sb-portfolio-auth',
+        storageKey: SESSION_KEY,
         detectSessionInUrl: true,
         persistSession: true,
         autoRefreshToken: true,
       },
     });
-    sb.auth.onAuthStateChange((_evt, s) => { cloudSession = s || null; });
+    sb.auth.onAuthStateChange((evt, s) => {
+      cloudSession = pendingSignOut ? null : s || null;   // a renewal under a sign-out
+      // Refused, or signed out in another tab: gate now, whatever is open.
+      if (evt === 'SIGNED_OUT') setTimeout(() => { if (!hasStoredSession()) gateSignedOut(); }, 0);
+      // The library renews (or is refused) on its own timer too: follow it,
+      // outside this callback.
+      else if (cloudOffline && s) setTimeout(maybeRetrySync, 0);
+    });
   }
-  const got = await sb.auth.getSession();
+  // Offline with an expired token, supabase-js 2.110.0 retries for ~25 s and
+  // then answers { session: null, error: AuthRetryableFetchError }, keeping
+  // the stored session. A refusal removes it.
+  let got;
+  const n = signOuts;
+  try { got = await sb.auth.getSession(); }
+  catch (error) { got = { data: { session: null }, error }; }
+  if (n !== signOuts) return false;
   cloudSession = (got.data && got.data.session) || null;
+  cloudOffline = IS_SHELL && !cloudSession && isRetryableAuthError(got.error) && hasStoredSession();
   return !!cloudSession;
 }
 
@@ -157,11 +208,16 @@ function authStep(step) {
   if (step === 'password') document.getElementById('authPassword').focus();
 }
 
+// The library may not have loaded at launch: ask for it again before signing in.
+async function signInReady() {
+  if (!sb) { await loadCloudLibrary(); await initCloud(); }
+  if (!sb) authMsg("Can't reach the sign-in service. Check your connection and try again.", true);
+  return !!sb;
+}
 async function authRequestCode() {
   const email = document.getElementById('authEmail').value.trim().toLowerCase();
   if (!email) { authMsg('Enter your email.', true); return; }
-  if (!sb) { await initCloud(); }
-  if (!sb) { authMsg('Cloud library not loaded — check your connection and reload.', true); return; }
+  if (!(await signInReady())) return;
   authMsg('Sending sign-in email…');
   // shouldCreateUser stays true: the signup allowlist (DB trigger + optional
   // auth hook) rejects any email not on the allowlist server-side, so this
@@ -180,6 +236,7 @@ async function authRequestCode() {
 async function authVerifyCode() {
   const token = document.getElementById('authCode').value.trim();
   if (!token || !pendingOtpEmail) { authMsg('Enter the 6-digit code from the email.', true); return; }
+  if (!(await signInReady()) || !(await signOutDone())) return;
   authMsg('Verifying…');
   const { data, error } = await sb.auth.verifyOtp({ email: pendingOtpEmail, token, type: 'email' });
   if (error) { authMsg(error.message, true); return; }
@@ -195,8 +252,8 @@ async function authSubmitPassword() {
   const password = document.getElementById('authPassword').value;
   if (!email) { authStep('email'); authMsg('Enter your email first.', true); return; }
   if (!password) { authMsg('Enter your password.', true); return; }
-  if (!sb) { await initCloud(); }
-  if (!sb) { authMsg('Cloud library not loaded — check your connection and reload.', true); return; }
+  if (!(await signInReady())) return;
+  if (!(await signOutDone())) return;
   authMsg('Signing in…');
   const { data, error } = await sb.auth.signInWithPassword({ email, password });
   if (error) { authMsg(error.message, true); return; }
@@ -205,6 +262,8 @@ async function authSubmitPassword() {
 }
 
 async function afterSignIn() {
+  localStorage.removeItem(SIGNED_OUT_KEY);
+  cloudOffline = false;
   if (cloudGateMode === 'migrate') {
     // No blind push: the decision matrix arbitrates (an empty cloud gets a
     // push; a cloud with data triggers the explicit conflict question).
@@ -220,14 +279,73 @@ async function afterSignIn() {
     hideAuthGate();
     await syncOnSignIn();
     renderCloudButton();
+    settleBoot();
   }
 }
 
+// The signOut() still waiting on the server: it ends by removing the stored
+// session, so a new sign-in must not start under it.
+let pendingSignOut = null;
+const after = (ms, value) => new Promise(r => setTimeout(() => r(value), ms));
+
+async function signOutDone() {
+  if (!pendingSignOut) return true;
+  authMsg('Finishing sign-out…');
+  const done = await Promise.race([pendingSignOut.then(() => true), after(5000, false)]);
+  if (!done) authMsg('Still signing out — try again in a moment, or close and reopen the app.', true);
+  return done;
+}
+
+// The phone's gate for a session that is gone: refused, or signed out here or
+// in another tab. Safe to call again — a gate already up is left as it is.
+// Edits not yet pushed stay on the device for the next sign-in's sync.
+function gateSignedOut() {
+  signOuts++;
+  if (!IS_SHELL) return;
+  cloudSession = null;
+  cloudOffline = false;
+  clearCloudIssue();
+  renderCloudButton();
+  if (typeof renderAttentionStrip === 'function') renderAttentionStrip();
+  hideCloudMenu();   // it would sit above the gate
+  if (document.getElementById('authGate').style.display !== 'flex') showAuthGate('gate');
+  else if (document.getElementById('authMsg').textContent.startsWith('No connection')) authMsg('');
+}
+// Another tab signed out. A token rotation or a sign-in writes a value, so
+// neither gates.
+window.addEventListener('storage', (e) => {
+  if (e.key === SIGNED_OUT_KEY ? e.newValue != null
+      : e.key === SESSION_KEY && e.newValue == null && !hasStoredSession()) gateSignedOut();
+});
+
 async function cloudSignOut() {
-  if (sb) await sb.auth.signOut();
+  // First, as the page may close before signOut answers.
+  let marked = true;
+  try { localStorage.setItem(SIGNED_OUT_KEY, '1'); } catch { marked = false; }   // storage full
+  // No mark to outlive a reload: the session goes now. The library reads its
+  // token from storage, so the server is then not told.
+  if (!marked) dropStoredSession();
+  cloudSession = null;
+  cloudOffline = false;
+  clearCloudIssue();
+  renderCloudButton();
+  if (typeof renderAttentionStrip === 'function') renderAttentionStrip();
+  gateSignedOut();
+  let told = false;
+  if (sb) {
+    pendingSignOut = Promise.resolve().then(() => sb.auth.signOut())
+      .then(r => !r?.error, () => false)
+      .finally(() => { pendingSignOut = null; });
+    // Offline the library retries for ~25 s before giving up: do not wait on it.
+    told = await Promise.race([pendingSignOut, after(3000, false)]) && marked;
+  }
+  dropStoredSession();
   cloudSession = null;
   renderCloudButton();
-  if (IS_SHELL) showAuthGate('gate');
+  gateSignedOut();   // again: whatever was in flight does not outlast this
+  if (IS_SHELL && !told && !document.getElementById('authMsg').textContent) {
+    authMsg('Signed out on this device. The server could not be reached.');
+  }
 }
 
 // ─── Data plane (owner-only RLS tables) ──────────────────────────────────────
@@ -563,15 +681,104 @@ function readFailed(msg, retry) {
 // to the network, to the foreground, or the 15-minute refresh tries once more
 // — at most every 30 s, never during a sync, never under anything he is typing in.
 let lastSyncRetry = 0;
+let retryTimer = null;   // a reconnect put off while a form is open
+const formOpen = () => !!(editingId || quickPriceId || splittingId || document.querySelector('#updBody input[data-dirty]'));
 function maybeRetrySync() {
+  clearTimeout(retryTimer);
+  const typing = formOpen();
+  if (cloudOffline) {
+    if (typing) retryTimer = setTimeout(maybeRetrySync, 5000);
+    else cloudReconnect().catch(() => {});
+    return;
+  }
   if (!cloudReady() || !cloudSyncIssue() || syncInFlight) return;
   if (Date.now() - lastSyncRetry < 30000) return;
-  if (editingId || quickPriceId || splittingId || document.querySelector('#updBody input[data-dirty]')) return;
+  if (typing) return;
   lastSyncRetry = Date.now();
   syncOnSignIn({ retry: true }).catch(() => {});
 }
 window.addEventListener('online', maybeRetrySync);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') maybeRetrySync(); });
+
+// Unreachable, on the phone: with holdings on this device show them, said to
+// be this device's copy; with none there is nothing to show but the gate.
+function showOffline() {
+  if (holdings.length) {
+    setCloudIssue(CLOUD_READ_SENTENCE, 'read');
+  } else {
+    showAuthGate('gate');
+    authMsg('No connection — your portfolio cannot load until you are back online.', true);
+  }
+  renderCloudButton();
+  render();
+}
+
+// The library never loaded (CDN unreachable at launch): ask for the same
+// script again, with the same integrity and crossorigin, never without.
+let libraryLoading = null;
+function loadCloudLibrary() {
+  if (typeof window.supabase !== 'undefined') return Promise.resolve(true);
+  return libraryLoading ||= new Promise((done) => {
+    const tag = document.querySelector('script[src*="@supabase/supabase-js"]');
+    if (!tag || !tag.integrity || !tag.crossOrigin) { done(false); return; }
+    const script = document.createElement('script');
+    script.integrity = tag.integrity;
+    script.crossOrigin = tag.crossOrigin;
+    script.onload = () => done(typeof window.supabase !== 'undefined');
+    script.onerror = () => { script.remove(); done(false); };
+    script.src = tag.src;
+    document.head.appendChild(script);
+  }).finally(() => { libraryLoading = null; });
+}
+
+// Anything he has typed and not finished with, the Ask box included.
+const typedInto = new Set();
+document.addEventListener('input', e => typedInto.add(e.target), true);
+function somethingTyped() {
+  return !!(formOpen() || importRows.length || document.activeElement?.matches('input, textarea, select') ||
+    [...typedInto, document.getElementById('askInput')].some(el => el?.isConnected && el.value));
+}
+
+// Last resort when the library will not load into this page: one reload, only
+// with a connection reported and nothing typed.
+const LIB_RELOAD_KEY = 'portfolio_lib_reload';
+function reloadForLibrary() {
+  if (!navigator.onLine || somethingTyped()) return;
+  try {
+    if (sessionStorage.getItem(LIB_RELOAD_KEY)) return;
+    sessionStorage.setItem(LIB_RELOAD_KEY, '1');
+  } catch { return; }
+  location.reload();
+}
+
+// Try the stored session again (online, foreground, the 15-minute timer).
+// Renewed → the normal sync, so edits made meanwhile go through the decision
+// matrix; refused → the gate.
+let reconnecting = false;
+async function cloudReconnect() {
+  if (reconnecting) return;
+  reconnecting = true;
+  const n = signOuts;
+  try {
+    if (!(await loadCloudLibrary())) { reloadForLibrary(); return; }
+    if (n !== signOuts) return;
+    const signedIn = await initCloud();
+    if (n !== signOuts || cloudOffline) return;
+    if (!signedIn) { gateSignedOut(); return; }
+    clearCloudIssue();
+    renderCloudButton();
+    render();
+    hideAuthGate();
+    await syncOnSignIn();
+    renderCloudButton();
+  } finally {
+    reconnecting = false;
+  }
+}
+async function cloudTryAgain() {
+  await cloudReconnect().catch(() => {});
+  if (cloudOffline) toast(CLOUD_READ_SENTENCE);
+}
 
 // Local machine only: merge data/history.json into cloud history — fills
 // every date the cloud lacks, never touches existing rows (server close
@@ -599,7 +806,7 @@ async function seedHistory() {
 
 // ─── Version restore (clobber insurance UI) ──────────────────────────────────
 async function cloudVersionRestore() {
-  if (!cloudReady()) { toast('Sign in first.'); return; }
+  if (!cloudReady()) { toast(cloudOffline ? CLOUD_READ_SENTENCE : 'Sign in first.'); return; }
   const { data, error } = await sb.from('portfolio_state_versions')
     .select('id, saved_at').order('id', { ascending: false }).limit(5);
   if (error || !data || !data.length) { toast('No cloud versions yet.'); return; }
@@ -640,7 +847,10 @@ function renderCloudButton() {
   if (!btn) return;
   btn.style.display = '';
   shownSyncIssue = !!cloudSyncIssue();
-  if (cloudReady()) {
+  if (cloudOffline) {
+    btn.textContent = '☁ Offline';
+    btn.onclick = showCloudMenu;
+  } else if (cloudReady()) {
     // Never claim "Synced" while the last push failed.
     btn.textContent = cloudSyncIssue() ? '☁ Not synced'
       : IS_SHELL ? '☁ Synced' : '☁ Cloud synced';
@@ -655,6 +865,7 @@ function renderCloudButton() {
 
 function showCloudMenu() {
   document.getElementById('cloudMenu').style.display = 'flex';
+  document.getElementById('cloudRetry').style.display = cloudOffline ? '' : 'none';
   const info = document.getElementById('cloudMenuInfo');
   if (info) {
     info.textContent = cloudSyncIssue()
@@ -709,6 +920,7 @@ const isRetryableAuthError = e => !!e && e.name === 'AuthRetryableFetchError';
 function cloudSignedOut() {
   cloudSession = null;
   renderCloudButton();     // header and Ask card both follow
+  gateSignedOut();         // phone only
 }
 
 let tokenRenewal = null;   // one refresh in flight, shared by every refused call
@@ -720,12 +932,14 @@ async function renewAccessToken(refused) {
     return cloudSession.access_token;
   }
   if (!tokenRenewal) {
+    const n = signOuts;
     tokenRenewal = (async () => {
       let res;
       // Throws only on a lock timeout or a client without auth: say "could not
       // reach" rather than sign him out on something we cannot read.
       try { res = await sb.auth.refreshSession(); } catch { throw authUnreachable(); }
       const s = res && res.data && res.data.session;
+      if (n !== signOuts) return null;
       if (s && s.access_token) { cloudSession = s; return s.access_token; }
       if (isRetryableAuthError(res && res.error)) throw authUnreachable();
       // Refused. Another tab may have rotated the refresh token first; then
@@ -733,6 +947,7 @@ async function renewAccessToken(refused) {
       try {
         const got = await sb.auth.getSession();
         const w = got && got.data && got.data.session;
+        if (n !== signOuts) return null;
         if (w && w.access_token && w.access_token !== refused && tokenLife(w) > TOKEN_MIN_LIFE_S) {
           cloudSession = w;
           return w.access_token;
@@ -749,6 +964,7 @@ async function renewAccessToken(refused) {
 async function accessToken() {
   if (!cloudReady()) return null;
   let s = cloudSession, error = null;
+  const n = signOuts;
   try {
     const got = await sb.auth.getSession();
     s = (got && got.data && got.data.session) || null;
@@ -758,6 +974,15 @@ async function accessToken() {
     // still gets its one refresh below, exactly as before this existed.
     s = cloudSession;
   }
+  // Another tab may have just rotated the token: read once more, no loop.
+  if (!s?.access_token && !isRetryableAuthError(error) && hasStoredSession()) {
+    try {
+      const got = await sb.auth.getSession();
+      s = got?.data?.session || null;
+      error = got?.error || null;
+    } catch { throw authUnreachable(); }
+  }
+  if (n !== signOuts) return null;
   if (!s || !s.access_token) {
     if (isRetryableAuthError(error)) throw authUnreachable();
     cloudSignedOut();
@@ -822,16 +1047,26 @@ async function proxyPost(path, body, timeoutMs = 60000, signal = null) {
 
 // ─── Boot (called at the end of app.js init) ─────────────────────────────────
 async function cloudBoot() {
+  const n = signOuts;
   const signedIn = await initCloud();
-  renderCloudButton();
-  if (IS_SHELL) {
-    if (!signedIn) { showAuthGate('gate'); return; }
-    await syncOnSignIn();
-  } else if (signedIn) {
-    // Continuous two-way sync for the Mac — the one-shot "migrate" trap is
-    // gone; every boot arbitrates through the decision matrix.
-    await syncOnSignIn();
-    await seedHistory();
+  if (n !== signOuts) {   // signed out meanwhile: the gate is the phone's answer
+    renderCloudButton();
+    if (!IS_SHELL) settleBoot();
+    return;
+  }
+  if (cloudOffline) showOffline();
+  else renderCloudButton();
+  // Signed out on the phone: not settled until he signs in (afterSignIn).
+  if (IS_SHELL && !signedIn && !cloudOffline) { gateSignedOut(); return; }
+  try {
+    if (signedIn) {
+      // Continuous two-way sync for the Mac — the one-shot "migrate" trap is
+      // gone; every boot arbitrates through the decision matrix.
+      await syncOnSignIn();
+      if (!IS_SHELL) await seedHistory();
+    }
+  } finally {
+    settleBoot();
   }
 }
 

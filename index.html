@@ -128,6 +128,7 @@
       <button type="button" class="ask-link" onclick="document.getElementById('btnCloud')?.click()">Sign in with ☁</button>
       to ask.
     </p>
+    <p class="ask-signin" id="askOffline" style="display:none;">Ask needs a connection.</p>
     <div class="ask-chips" id="askChips"></div>
     <!-- One line at 375px (Drop 2, 2026-10-04): it was five lines under every
          visit's first screen. Measured at 375: 257px of text in a 293px box.
@@ -415,6 +416,7 @@
   <div class="auth-card">
     <h2>Cloud sync</h2>
     <p class="auth-sub" id="cloudMenuInfo"></p>
+    <button class="btn btn-primary auth-btn" id="cloudRetry" style="display:none;" onclick="hideCloudMenu();cloudTryAgain()">Try again</button>
     <button class="btn btn-ghost auth-btn" onclick="hideCloudMenu();cloudVersionRestore()">↩ Restore a previous version…</button>
     <button class="btn btn-ghost auth-btn" onclick="hideCloudMenu();cloudSignOut()">Sign out</button>
     <button class="btn btn-primary auth-btn" onclick="hideCloudMenu()">Close</button>
