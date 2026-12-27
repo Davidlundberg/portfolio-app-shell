@@ -114,7 +114,11 @@
   <div class="card" id="askCard" style="display:none;">
     <div class="ask-head">
       <h2>Ask</h2>
-      <button type="button" class="ask-link" id="askClear" onclick="clearAskThread()" style="display:none;">Clear</button>
+      <span class="ask-head-links">
+        <button type="button" class="ask-link" id="askUndo" onclick="undoAskClear()" style="display:none;">Undo</button>
+        <button type="button" class="ask-link" id="askClear" onclick="clearAskThread()" style="display:none;">Clear</button>
+      </span>
+      <span class="sr-only" id="askSay" role="status"></span>
     </div>
     <div id="askThread" aria-live="polite"></div>
     <div class="ask-box">
@@ -122,7 +126,9 @@
         aria-label="Ask anything about your portfolio"
         placeholder="Ask anything about your portfolio…"
         oninput="askEdited(this)" onkeydown="askKeydown(event)"></textarea>
-      <button type="button" class="btn btn-primary" id="askSend" onclick="submitAsk()">Ask</button>
+      <!-- Enter never stops a question, even with Stop focused; Space and a tap do. -->
+      <button type="button" class="btn btn-primary" id="askSend" onclick="askButton()"
+        onkeydown="if (askBusy && event.key === 'Enter') event.preventDefault()">Ask</button>
     </div>
     <p class="ask-signin" id="askSignin" style="display:none;">
       <button type="button" class="ask-link" onclick="document.getElementById('btnCloud')?.click()">Sign in with ☁</button>

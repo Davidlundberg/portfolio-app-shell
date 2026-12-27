@@ -816,7 +816,11 @@ input[type="file"] { display: none; }
 .ask-link:hover { color: var(--accent-hover); }
 .ask-link:focus-visible { outline: none; box-shadow: 0 0 0 4px rgba(13,148,136,0.2); border-radius: 4px; }
 [data-theme="dark"] .ask-link { color: var(--accent-light); }
+.ask-link:disabled { opacity: 0.45; cursor: default; }
+/* 20px: the two 44px tap overlays below reach 8px out from each link. */
+.ask-head-links { display: flex; gap: 20px; }
 #askEarlier { display: block; margin-bottom: 12px; }
+.ask-again { display: block; margin: 4px 0 0 12px; }
 /* A link inside a line of prose: the prose's own size, and a taller hit area
    than the text without moving the lines around it. */
 /* 13px each side: "Change your bands" measured 42px tall at 12 (CPO, Drop 2 round 1). */
@@ -841,7 +845,7 @@ input[type="file"] { display: none; }
   border-color: var(--accent);
   animation: focus-glow 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
-.ask-box .btn { height: 40px; }
+.ask-box .btn { height: 40px; min-width: 72px; justify-content: center; }
 .ask-signin { font-size: 13px; color: var(--text-secondary); margin-top: 10px; }
 .ask-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .ask-chips:empty { display: none; }
@@ -878,7 +882,8 @@ input[type="file"] { display: none; }
      placeholder, which has to be smaller to fit beside the button at 390px. */
   .ask-box textarea { font-size: 16px; line-height: 22px; min-height: 44px; max-height: 132px; padding: 10px; }
   .ask-box textarea::placeholder { font-size: 13px; }
-  .ask-box .btn { height: 44px; padding: 0 12px; }
+  /* No wider than "Ask" alone was: the placeholder needs the room at 375. */
+  .ask-box .btn { height: 44px; padding: 0 6px; min-width: 48px; }
   .ask-chip { padding: 9px 14px; }
   /* Starters are 37px tall and now sit under every thread: a 44px tap target
      is laid over each (as for Clear below) rather than growing the rows. The
@@ -889,10 +894,12 @@ input[type="file"] { display: none; }
   }
   /* Clear / Show earlier are a line of 13px text: a 44px tap target is laid
      over each, so the finger gets its room and nothing on the card moves. */
-  #askClear, #askEarlier { position: relative; }
-  #askClear::after, #askEarlier::after {
+  #askUndo, #askClear, #askEarlier, .ask-again { position: relative; }
+  #askUndo::after, #askClear::after, #askEarlier::after, .ask-again::after {
     content: ''; position: absolute; left: -8px; right: -8px; top: 50%; height: 44px; transform: translateY(-50%);
   }
+  /* Its target must clear the error line above and the question below. */
+  .ask-again { margin: 14px 0 0 12px; }
 }
 
 /* ── Collapsible cards ──

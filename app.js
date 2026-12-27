@@ -5883,14 +5883,30 @@ const ASK_KEEP_TURNS = 30, ASK_HISTORY_TURNS = 10, ASK_OPEN_TURNS = 2;
 // Which shell asked, for the function's log line (`v=`), so "is the phone on
 // the new shell?" and "is anyone using Ask?" are log queries, not guesses.
 // Must equal sw.js VERSION — tests/ask.spec.js fails the build when they drift.
-const ASK_SHELL_VERSION = 'v1.13.4';
+const ASK_SHELL_VERSION = 'v1.13.5';
+// What a question is stored as from the moment it is sent, so closing the app
+// mid-answer cannot lose it: the answer or the failure replaces it.
+const ASK_CUT_OFF = 'This was cut off before an answer came back.';
+const ASK_SIGNED_OUT = 'You were signed out before an answer came back.';
+const ASK_UNDO_MS = 10000;
+// A double tap must not send and then stop, or stop and then send; nor may a
+// tap meant for Stop send, or one meant for Undo clear, as the button changes.
+const ASK_TAP_GUARD_MS = 500;
 let askBusy = false;
+let askSentAt = 0, askSettledAt = 0, askUndoneAt = 0;
+let askUndo = null;                // { thread, restored, earlier, at, timer } after Clear
+// A page on its way out fails its own requests: that is a cut-off, not a
+// failure. Both events, as Chromium rejects the fetch before pagehide.
+let askLeaving = false;
+for (const e of ['beforeunload', 'pagehide']) window.addEventListener(e, () => { askLeaving = true; });
+window.addEventListener('pageshow', () => { askLeaving = false; });
 let askAbort = null;               // the in-flight question's AbortController
 let askShowEarlier = false;
 let askThread = loadAskThread();   // [{ q, a | error, ts }] (+ pending while in flight)
 // Turns restored from an earlier visit start folded away: the page opens quiet,
-// not with last week's answers sitting above the holdings.
-let askRestored = askThread.length;
+// not with last week's answers sitting above the holdings. A question that was
+// cut off stays open: he has not seen the end of it.
+let askRestored = askThread.length - (askThread.at(-1)?.error === ASK_CUT_OFF ? 1 : 0);
 
 // Dollar amounts named in a question ("where would my next $5,000 go?"), so
 // the question can carry the engine's own result for exactly that sum instead
@@ -6510,22 +6526,107 @@ function loadAskThread() {
 }
 function saveAskThread() {
   try {
-    const done = askThread.filter(t => !t.pending).slice(-ASK_KEEP_TURNS);
+    const done = askThread.map(t => t.pending ? { q: t.q, error: ASK_CUT_OFF, ts: t.ts } : t)
+      .slice(-ASK_KEEP_TURNS);
     if (done.length) localStorage.setItem(ASK_THREAD_KEY, JSON.stringify(done));
     else localStorage.removeItem(ASK_THREAD_KEY);
   } catch (e) { /* the thread still lives in memory */ }
 }
-function clearAskThread() {
-  // A question still in flight is dropped with the thread — otherwise the card
-  // sits busy, chips dead, until an answer nobody is waiting for times out.
+// Ends the question in flight. Its own submitAsk sees the abort and touches nothing.
+function askDrop() {
   askAbort?.abort();
   askAbort = null;
   askBusy = false;
+}
+const askStopped = t => ({ q: t.q, error: 'Stopped.', ts: t.ts });
+function askPutBack(q, src) {
+  const input = document.getElementById('askInput');
+  input.value = q;
+  askSrc = src === 'typed' ? null : src;
+  askAutoGrow(input);
+}
+
+// Stop: the question comes off the thread and back into the box. If he has
+// started another there, that stays and this one is left as unanswered.
+function stopAsk() {
+  const i = askThread.findIndex(t => t.pending);
+  if (i < 0) return;
+  const turn = askThread[i], input = document.getElementById('askInput');
+  askDrop();
+  askSettledAt = Date.now();
+  if (!input.value.trim() || input.value.trim() === turn.q) {
+    askThread.splice(i, 1);
+    askPutBack(turn.q, turn.src);
+    // Not on a phone: the keyboard would jump up over the card.
+    if (!window.matchMedia?.('(pointer: coarse)').matches) input.focus();
+  } else {
+    askThread[i] = askStopped(turn);
+  }
+  saveAskThread();
+  renderAskThread();
+}
+function askButton() {
+  if (askBusy) { if (Date.now() - askSentAt >= ASK_TAP_GUARD_MS) stopAsk(); }
+  else if (Date.now() - askSettledAt >= ASK_TAP_GUARD_MS) submitAsk();
+}
+
+function clearAskThread() {
+  if (Date.now() - askUndoneAt < ASK_TAP_GUARD_MS) return;   // a double tap on Undo
+  // A question still in flight is dropped with the thread — otherwise the card
+  // sits busy, chips dead, until an answer nobody is waiting for times out.
+  askDrop();
+  if (!askThread.length) return;
+  // One level of Undo: a second Clear offers back what it cleared, no more.
+  closeAskUndo();
+  askUndo = { thread: askThread.map(t => t.pending ? askStopped(t) : t), restored: askRestored,
+    earlier: askShowEarlier, at: Date.now(), timer: setTimeout(expireAskUndo, ASK_UNDO_MS) };
   askThread = [];
   askRestored = 0;
   askShowEarlier = false;
   saveAskThread();
   renderAskThread();
+  // A tick after it was emptied, or a second Clear in a row is not announced.
+  setTimeout(() => { if (askUndo) document.getElementById('askSay').textContent = 'Cleared. Undo is available for 10 seconds.'; }, 100);
+  document.getElementById('askUndo').focus({ preventScroll: true });
+}
+function closeAskUndo() {
+  if (askUndo) clearTimeout(askUndo.timer);
+  askUndo = null;
+  document.getElementById('askSay').textContent = '';
+}
+// Where focus goes when Undo leaves. A button, so no phone keyboard.
+function askFocusClear() {
+  const clear = document.getElementById('askClear');
+  if (clear.style.display !== 'none') clear.focus({ preventScroll: true });
+}
+function expireAskUndo() {
+  const had = document.activeElement?.id === 'askUndo';
+  closeAskUndo();
+  renderAskState();
+  if (had) askFocusClear();
+}
+// What he has asked since the Clear goes after what comes back.
+function undoAskClear() {
+  if (!askUndo || Date.now() - askUndo.at < ASK_TAP_GUARD_MS) return;   // a double tap on Clear
+  const { thread, restored, earlier } = askUndo;
+  closeAskUndo();
+  askUndoneAt = Date.now();
+  const again = t => t.error && askThread.some(n => n.q === t.q);
+  askRestored = restored - thread.slice(0, restored).filter(again).length;
+  askThread = [...thread.filter(t => !again(t)), ...askThread];
+  askShowEarlier = earlier;
+  saveAskThread();
+  renderAskThread();
+  document.getElementById('askSay').textContent = 'Restored.';
+  askFocusClear();
+}
+// Fills, never sends, and never over something else he has typed.
+function askAgain(i) {
+  const t = askThread[i], input = document.getElementById('askInput');
+  if (!t || askBusy) return;
+  const cur = input.value.trim();
+  if (cur && cur !== t.q) { toast('Your typed question is still in the box.'); return; }
+  askFill(t.q, cur ? askSrc : null);
 }
 function toggleAskEarlier() {
   askShowEarlier = !askShowEarlier;
@@ -6571,7 +6672,8 @@ function askTurnHtml(t) {
   return `<div class="ask-turn">
       <p class="ask-q">${esc(t.q)}${when}</p>
       ${t.pending ? '<div class="ask-a ask-wait">Thinking… this can take up to half a minute.</div>'
-        : t.error ? `<div class="ask-a ask-err">${esc(t.error)}</div>`
+        : t.error ? `<div class="ask-a ask-err">${esc(t.error)}</div>
+      <button type="button" class="ask-link ask-again" onclick="askAgain(${askThread.indexOf(t)})"${askBusy ? ' disabled' : ''}>Ask again</button>`
         : `<div class="ask-a">${askRender(t.a)}</div>`}
     </div>`;
 }
@@ -6598,12 +6700,13 @@ function renderAskState() {
   // Until then say nothing, rather than flash "sign in" at someone signed in.
   const known = document.getElementById('btnCloud')?.style.display !== 'none';
   const signedOut = known && !cloudReady();
-  send.disabled = askBusy || signedOut;
-  send.textContent = askBusy ? '…' : 'Ask';
+  send.disabled = !askBusy && signedOut;    // Stop works offline too
+  send.textContent = askBusy ? 'Stop' : 'Ask';
   const offline = typeof cloudOffline !== 'undefined' && cloudOffline;
   document.getElementById('askSignin').style.display = signedOut && !offline ? '' : 'none';
   document.getElementById('askOffline').style.display = signedOut && offline ? '' : 'none';
   document.getElementById('askClear').style.display = askThread.length ? '' : 'none';
+  document.getElementById('askUndo').style.display = askUndo ? '' : 'none';
   // Starters stay whenever he can ask, thread or not; signed out they would
   // only fill a box he cannot send.
   const chips = document.getElementById('askChips');
@@ -6663,12 +6766,19 @@ async function submitAsk() {
   // Only completed turns go back to the model; an error bubble is not something it said.
   const history = askThread.filter(t => t.a && !t.error)
     .slice(-ASK_HISTORY_TURNS).map(t => ({ q: t.q, a: t.a }));
-  const turn = { q, pending: true, ts: Date.now() };
-  const ctl = askAbort = new AbortController();
   const src = askSrc || 'typed';
+  const turn = { q, src, pending: true, ts: Date.now() };
+  const ctl = askAbort = new AbortController();
   askSrc = null;
   askBusy = true;
+  askSentAt = Date.now();
+  askLeaving = false;      // still here: a navigation that was called off
+  // Asked again: the unanswered copy gives way to this one.
+  const again = t => t.error && t.q === q;
+  askRestored -= askThread.slice(0, askRestored).filter(again).length;
+  askThread = askThread.filter(t => !again(t));
   askThread.push(turn);
+  saveAskThread();
   if (input) { input.value = ''; askAutoGrow(input); }
   // On a phone the keyboard would otherwise sit on top of the answer.
   if (input && window.matchMedia?.('(pointer: coarse)').matches) input.blur();
@@ -6690,24 +6800,33 @@ async function submitAsk() {
     // out): that is the card's sign-in state, not an answer that failed.
     result = e?.name === 'SignedOutError' ? { signedOut: true } : { error: askErrorText(e) };
   }
-  // Cleared while it was thinking: Clear already reset the card and a newer
+  // Stopped or cleared while it was thinking: the card has moved on and a newer
   // question may be in flight, so this one has nothing left to touch.
-  if (!askThread.includes(turn)) return;
+  if (ctl.signal.aborted) return;
   askBusy = false;
   askAbort = null;
+  askSettledAt = Date.now();
+  if (askLeaving && result.error) result = { error: ASK_CUT_OFF };
   if (result.signedOut) {
-    // No bubble, nothing saved: the question goes back in the box (unless he
-    // has typed the next one) and the sign-in line shows under it.
-    askThread.splice(askThread.indexOf(turn), 1);
-    if (input && !input.value) { input.value = q; askSrc = src === 'typed' ? null : src; askAutoGrow(input); }
-    saveAskThread();
-    renderAskThread();
-    return;
+    const typed = input?.value.trim();
+    // Something else is in the box, or the page is going: the thread is the
+    // only place left to keep the question.
+    if (askLeaving || (typed && typed !== q)) result = { error: ASK_SIGNED_OUT };
+    else {
+      // No bubble, nothing saved: the question goes back in the box and the
+      // sign-in line shows under it.
+      askThread.splice(askThread.indexOf(turn), 1);
+      if (input && !typed) askPutBack(q, src);
+      saveAskThread();
+      renderAskThread();
+      return;
+    }
   }
   delete turn.pending;
+  delete turn.src;
   Object.assign(turn, result);
   // A failed question goes back in the box, unless he has started another.
-  if (result.error && input && !input.value) { input.value = q; askSrc = src === 'typed' ? null : src; askAutoGrow(input); }
+  if (result.error && input && !input.value) askPutBack(q, src);
   saveAskThread();
   renderAskThread();
   askScrollToLatest();
